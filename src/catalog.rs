@@ -111,9 +111,80 @@ impl Catalog {
         }
     }
 
-    /// Looks a tool up by namespace and JavaScript name.
-    pub fn get(&self, namespace: &str, js_name: &str) -> Option<&ToolEntry> {
-        self.tools.get(&format!("{namespace}.{js_name}"))
+    /// Looks a tool up by namespace and name, as either the JavaScript name
+    /// (`list_items`) or the server's original one (`list-items`).
+    pub fn get(&self, namespace: &str, name: &str) -> Option<&ToolEntry> {
+        if let Some(t) = self.tools.get(&format!("{namespace}.{name}")) {
+            return Some(t);
+        }
+        let mut in_ns = self.tools.values().filter(|t| t.namespace == namespace);
+        in_ns.find(|t| t.original == name)
+    }
+
+    /// Looks a tool up by `namespace.name`, either name form.
+    pub fn resolve(&self, path: &str) -> Option<&ToolEntry> {
+        let (namespace, name) = path.split_once('.')?;
+        self.get(namespace, name)
+    }
+
+    /// Up to three tools in `namespace` whose names look like `name`: the same
+    /// letters ignoring case and punctuation, then one name inside the other,
+    /// then shared words. Returns `namespace.js_name` paths, best first.
+    pub fn suggest(&self, namespace: &str, name: &str) -> Vec<String> {
+        let squash = |s: &str| -> String {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() > 1)
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let want = squash(name);
+        let want_words = words(name);
+        let mut scored: Vec<(usize, &ToolEntry)> = self
+            .tools
+            .values()
+            .filter(|t| t.namespace == namespace)
+            .filter_map(|t| {
+                let have = squash(&t.js_name);
+                let score = if have == want {
+                    100
+                } else if want.len() >= 3 && (have.contains(&want) || want.contains(&have)) {
+                    50
+                } else {
+                    let have_words = words(&t.js_name);
+                    let shared = want_words.iter().filter(|w| have_words.contains(w)).count();
+                    shared * 10
+                };
+                (score > 0).then_some((score, t))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.js_name.cmp(&b.1.js_name)));
+        scored.iter().take(3).map(|(_, t)| t.path()).collect()
+    }
+
+    /// The error for a call to a tool that doesn't exist, naming the
+    /// namespace and the closest tools in it.
+    pub fn not_a_tool(&self, namespace: &str, name: &str) -> String {
+        if !self.tools.values().any(|t| t.namespace == namespace) {
+            return format!(
+                "{namespace}.{name} is not a tool: {namespace} is not a tool namespace. Use search to list namespaces."
+            );
+        }
+        match self.suggest(namespace, name).as_slice() {
+            [] => format!("{namespace}.{name} is not a tool. Use search to find tools."),
+            [one] => format!(
+                "{namespace}.{name} is not a tool. Did you mean {one}? Use search to find tools."
+            ),
+            many => format!(
+                "{namespace}.{name} is not a tool. Did you mean {}? Use search to find tools.",
+                many.join(" or ")
+            ),
+        }
     }
 
     /// Namespace → its tools' JavaScript names, for the script prelude.
@@ -210,7 +281,7 @@ impl Catalog {
         for name in names {
             let name = name.trim().trim_end_matches("()");
             let matches: Vec<&ToolEntry> = if name.contains('.') {
-                self.tools.get(name).into_iter().collect()
+                self.resolve(name).into_iter().collect()
             } else {
                 self.tools
                     .values()
@@ -218,7 +289,11 @@ impl Catalog {
                     .collect()
             };
             if matches.is_empty() {
-                let _ = writeln!(out, "// {name}: no such tool or namespace\n");
+                let why = match name.split_once('.') {
+                    Some((ns, tool)) => self.not_a_tool(ns, tool),
+                    None => format!("{name} is not a namespace. Use search to list namespaces."),
+                };
+                let _ = writeln!(out, "// {why}\n");
             }
             for t in matches {
                 out.push_str(&signature(t));
@@ -456,6 +531,68 @@ mod tests {
         assert_eq!(js_ident("2fa"), "_2fa");
         assert_eq!(namespace_for("cli"), "cli_mcp");
         assert_eq!(namespace_for("git-hub"), "git_hub");
+    }
+
+    fn demo_catalog() -> Catalog {
+        let mut c = Catalog::default();
+        c.add_server(
+            "demo",
+            vec![
+                ("list-items".into(), "List".into(), json!({}), None),
+                ("add".into(), "Add".into(), json!({}), None),
+                ("delete-item".into(), "Delete".into(), json!({}), None),
+            ],
+        );
+        c
+    }
+
+    #[test]
+    fn lookup_accepts_original_and_sanitised_names() {
+        let c = demo_catalog();
+        assert_eq!(c.get("demo", "list_items").unwrap().original, "list-items");
+        assert_eq!(c.get("demo", "list-items").unwrap().js_name, "list_items");
+        assert_eq!(
+            c.resolve("demo.list-items").unwrap().path(),
+            "demo.list_items"
+        );
+        assert!(c.get("demo", "listitems").is_none());
+        assert!(c.get("other", "list-items").is_none());
+        assert!(c.resolve("nodot").is_none());
+    }
+
+    #[test]
+    fn describe_accepts_either_name() {
+        let c = demo_catalog();
+        for name in ["demo.list-items", "demo.list_items"] {
+            let out = c.describe(&[name.to_string()]);
+            assert!(out.contains("demo.list_items(args:"), "{out}");
+        }
+        let out = c.describe(&["demo.listitems".to_string()]);
+        assert!(out.contains("Did you mean demo.list_items?"), "{out}");
+    }
+
+    #[test]
+    fn suggests_the_closest_names() {
+        let c = demo_catalog();
+        assert_eq!(c.suggest("demo", "listitems"), ["demo.list_items"]);
+        // A shared word ("item") is a weaker match, listed after the closer one.
+        assert_eq!(
+            c.suggest("demo", "LIST_ITEM"),
+            ["demo.list_items", "demo.delete_item"]
+        );
+        assert_eq!(c.suggest("demo", "list"), ["demo.list_items"]);
+        assert_eq!(c.suggest("demo", "remove-item"), ["demo.delete_item"]);
+        assert!(c.suggest("demo", "zzz").is_empty());
+        assert!(c.suggest("other", "add").is_empty());
+        assert_eq!(
+            c.not_a_tool("demo", "listitems"),
+            "demo.listitems is not a tool. Did you mean demo.list_items? Use search to find tools."
+        );
+        assert_eq!(
+            c.not_a_tool("demo", "zzz"),
+            "demo.zzz is not a tool. Use search to find tools."
+        );
+        assert!(c.not_a_tool("nope", "x").contains("not a tool namespace"));
     }
 
     #[test]

@@ -67,7 +67,9 @@ const PRELUDE: &str = r#"
     globalThis[ns] = new Proxy(obj, {
       get(o, k) {
         if (k in o || passthrough(k)) return o[k];
-        throw new Error(`${ns}.${String(k)} is not a tool. Available: ${Object.keys(o).join(", ")}`);
+        // Not a sanitised name: the host accepts the original name (`demo["list-items"]`)
+        // and, for a wrong one, replies with a suggestion.
+        return (args) => call(ns, k, args);
       },
     });
   }

@@ -99,6 +99,23 @@ async fn finds_and_describes_upstream_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn accepts_original_tool_names_and_suggests_for_typos() {
+    let s = start("names").await;
+    let code = r#"const a = await demo["list-items"]({ prefix: "ban" }); const b = await demo.list_items({ prefix: "ban" }); return [a.length, b.length, a[0].name];"#;
+    let (ok, out) = call(&s, "execute", json!({ "code": code })).await;
+    assert!(ok, "{out}");
+    let result: Value = serde_json::from_str(out.split("\n\n(").next().unwrap()).unwrap();
+    assert_eq!(result, json!([1, 1, "banana"]), "{out}");
+    let (ok, out) = call(&s, "describe", json!({ "names": ["demo.list-items"] })).await;
+    assert!(ok && out.contains("demo.list_items(args: {"), "{out}");
+    let (ok, out) = call(&s, "execute", json!({ "code": "await demo.listitems({})" })).await;
+    assert!(
+        !ok && out.contains("demo.listitems is not a tool. Did you mean demo.list_items?"),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chains_tool_calls_and_returns_only_the_result() {
     let s = start("execute").await;
     let code = r#"

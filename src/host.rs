@@ -98,7 +98,7 @@ impl Host {
             _ => {
                 let catalog = self.upstreams.catalog().await;
                 let Some(tool) = catalog.get(namespace, name) else {
-                    bail!("{namespace}.{name} is not a tool; use search to find tools");
+                    bail!("{}", catalog.not_a_tool(namespace, name));
                 };
                 self.upstreams
                     .call(&tool.server, &tool.original, args)
