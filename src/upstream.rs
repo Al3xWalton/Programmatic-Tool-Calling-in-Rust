@@ -215,3 +215,42 @@ async fn connect(cfg: &ServerConfig) -> Result<(Client, Vec<rmcp::model::Tool>)>
     let tools = client.list_all_tools().await?;
     Ok((client, tools))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An https upstream must reach the network. Without a TLS backend in
+    /// reqwest, every https URL was rejected ("scheme is not http") before
+    /// any connection was tried. rmcp hides that cause in its error text, so
+    /// the test checks behaviour instead: a plain TCP listener must see the
+    /// client connect and start a TLS handshake.
+    #[tokio::test]
+    async fn https_upstream_attempts_a_tls_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let port = listener.local_addr().expect("local addr").port();
+        let cfg = ServerConfig {
+            url: Some(format!("https://127.0.0.1:{port}/mcp")),
+            ..Default::default()
+        };
+        let attempt = tokio::spawn(async move { connect(&cfg).await.map(|_| ()) });
+        let accepted = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
+        attempt.abort();
+        assert!(
+            accepted.is_ok(),
+            "https upstream never opened a connection; reqwest has no TLS backend"
+        );
+    }
+
+    /// A closed port fails as a connection error, not a hang or a panic.
+    #[tokio::test]
+    async fn https_upstream_on_closed_port_errors() {
+        let cfg = ServerConfig {
+            url: Some("https://127.0.0.1:9/mcp".to_string()),
+            ..Default::default()
+        };
+        assert!(connect(&cfg).await.is_err());
+    }
+}
