@@ -10,6 +10,7 @@ mod config;
 mod engine;
 mod host;
 mod scripts;
+mod server;
 mod upstream;
 
 use std::io::Read;
@@ -41,6 +42,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run as an MCP server on stdio (what Claude Code and Codex start).
+    Serve,
     /// Run a script file (or stdin with `-`) and print its result.
     Exec {
         /// Path to a .js file, or - for stdin.
@@ -117,6 +120,7 @@ async fn run(command: Command, config_path: PathBuf) -> Result<()> {
         runtime: tokio::runtime::Handle::current(),
     });
     match command {
+        Command::Serve => server::serve(host).await,
         Command::Exec {
             file,
             args,
@@ -179,16 +183,9 @@ async fn exec(host: &Arc<Host>, code: String, args: &str, timeout_ms: u64) -> Re
     )
     .await;
     host.upstreams.close().await;
-    if outcome.ok {
-        println!("{}", serde_json::to_string_pretty(&outcome.result)?);
-    } else {
-        println!("Error: {}", outcome.error.as_deref().unwrap_or("unknown"));
-    }
-    for line in &outcome.logs {
-        eprintln!("{line}");
-    }
-    eprintln!("({} calls, {} ms)", outcome.calls, outcome.elapsed_ms);
-    if !outcome.ok {
+    let (ok, body) = server::render(&outcome);
+    println!("{body}");
+    if !ok {
         std::process::exit(1);
     }
     Ok(())

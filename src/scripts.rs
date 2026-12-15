@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// A saved script's metadata.
@@ -45,10 +45,35 @@ impl Scripts {
         Ok(())
     }
 
+    /// Saves (or replaces) a script.
+    pub fn save(&self, meta: &ScriptMeta, code: &str) -> Result<()> {
+        Self::check_name(&meta.name)?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        std::fs::write(self.dir.join(format!("{}.js", meta.name)), code)?;
+        std::fs::write(
+            self.dir.join(format!("{}.json", meta.name)),
+            serde_json::to_string_pretty(meta)?,
+        )?;
+        Ok(())
+    }
+
     /// A script's code, if it exists.
     pub fn source(&self, name: &str) -> Option<String> {
         Self::check_name(name).ok()?;
         std::fs::read_to_string(self.dir.join(format!("{name}.js"))).ok()
+    }
+
+    /// Deletes a script; false if there was none.
+    pub fn delete(&self, name: &str) -> Result<bool> {
+        Self::check_name(name)?;
+        let js = self.dir.join(format!("{name}.js"));
+        if !js.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_file(js)?;
+        let _ = std::fs::remove_file(self.dir.join(format!("{name}.json")));
+        Ok(true)
     }
 
     /// Every saved script, by name.
