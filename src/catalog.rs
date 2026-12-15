@@ -28,6 +28,10 @@ pub struct ToolEntry {
     pub namespace: String,
     /// The JavaScript name, e.g. `create_issue`.
     pub js_name: String,
+    /// The server's configured name, for the call.
+    pub server: String,
+    /// The tool's name on its server.
+    pub original: String,
     /// The tool's description.
     pub description: String,
     /// JSON Schema of the arguments.
@@ -95,12 +99,19 @@ impl Catalog {
             let entry = ToolEntry {
                 namespace: namespace.clone(),
                 js_name,
+                server: server.to_string(),
+                original,
                 description,
                 input_schema,
                 output_schema,
             };
             self.tools.insert(entry.path(), entry);
         }
+    }
+
+    /// Looks a tool up by namespace and JavaScript name.
+    pub fn get(&self, namespace: &str, js_name: &str) -> Option<&ToolEntry> {
+        self.tools.get(&format!("{namespace}.{js_name}"))
     }
 
     /// Namespace → its tools' JavaScript names, for the script prelude.

@@ -10,11 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use rmcp::model::CallToolRequestParams;
 use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use crate::catalog::Catalog;
@@ -100,6 +101,59 @@ impl Upstreams {
             .await
     }
 
+    /// Calls a tool on its server and turns the reply into one JSON value.
+    ///
+    /// Structured content wins; otherwise text blocks are parsed as JSON when
+    /// they are JSON. A reply marked as an error becomes an `Err`.
+    pub async fn call(&self, server: &str, tool: &str, args: Value) -> Result<Value> {
+        let connected = self.connected().await;
+        let client = connected
+            .clients
+            .get(server)
+            .with_context(|| format!("server {server} is not connected"))?;
+        let arguments = match args {
+            Value::Object(map) => map,
+            Value::Null => Default::default(),
+            other => bail!("{tool} takes an object of named arguments, not {other}"),
+        };
+        let result = client
+            .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments))
+            .await?;
+        let reply = serde_json::to_value(&result)?;
+        let is_error = reply
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let blocks: Vec<Value> = reply
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if is_error {
+            let text: Vec<String> = blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str).map(String::from))
+                .collect();
+            bail!(
+                "{}",
+                if text.is_empty() {
+                    "the tool reported an error".to_string()
+                } else {
+                    text.join("\n")
+                }
+            );
+        }
+        if let Some(structured) = reply.get("structuredContent").filter(|v| !v.is_null()) {
+            return Ok(structured.clone());
+        }
+        let mut values: Vec<Value> = blocks.into_iter().map(block_value).collect();
+        Ok(match values.len() {
+            0 => Value::Null,
+            1 => values.remove(0),
+            _ => Value::Array(values),
+        })
+    }
+
     /// Shuts every connection down.
     pub async fn close(&self) {
         if let Some(connected) = self.state.get() {
@@ -107,6 +161,20 @@ impl Upstreams {
                 client.cancellation_token().cancel();
             }
         }
+    }
+}
+
+/// A text block becomes its parsed JSON, or its string; other blocks stay as they are.
+fn block_value(block: Value) -> Value {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            let text = block
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+        }
+        _ => block,
     }
 }
 

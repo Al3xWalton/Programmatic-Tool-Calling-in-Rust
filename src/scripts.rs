@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// A saved script's metadata.
@@ -28,6 +29,26 @@ impl Scripts {
     /// Scripts kept in `dir`, created on first save.
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
+    }
+
+    fn check_name(name: &str) -> Result<()> {
+        let mut chars = name.chars();
+        let ok = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ok {
+            bail!(
+                "a script name must be a JavaScript identifier (letters, digits, _), got {name:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A script's code, if it exists.
+    pub fn source(&self, name: &str) -> Option<String> {
+        Self::check_name(name).ok()?;
+        std::fs::read_to_string(self.dir.join(format!("{name}.js"))).ok()
     }
 
     /// Every saved script, by name.

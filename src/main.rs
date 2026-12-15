@@ -7,15 +7,21 @@
 
 mod catalog;
 mod config;
+mod engine;
+mod host;
 mod scripts;
 mod upstream;
 
+use std::io::Read;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::config::{Config, ImportSource};
+use crate::host::Host;
 use crate::scripts::Scripts;
 use crate::upstream::Upstreams;
 
@@ -35,6 +41,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a script file (or stdin with `-`) and print its result.
+    Exec {
+        /// Path to a .js file, or - for stdin.
+        file: String,
+        /// Input for the script, as JSON.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Time limit in milliseconds.
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+    },
+    /// Run a saved script.
+    Run {
+        /// The script's name.
+        name: String,
+        /// Input for the script, as JSON.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Time limit in milliseconds.
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+    },
     /// Search the tools of every configured MCP server.
     Search {
         /// Words to search for; empty lists namespaces.
@@ -82,21 +110,49 @@ fn main() -> Result<()> {
 
 async fn run(command: Command, config_path: PathBuf) -> Result<()> {
     let config = Config::load(&config_path)?;
-    let upstreams = Upstreams::new(&config);
-    let scripts = Scripts::new(config.scripts_dir());
+    let host = Arc::new(Host {
+        upstreams: Arc::new(Upstreams::new(&config)),
+        scripts: Scripts::new(config.scripts_dir()),
+        cli: config.cli.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    });
     match command {
+        Command::Exec {
+            file,
+            args,
+            timeout_ms,
+        } => {
+            let code = if file == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?
+            };
+            exec(&host, code, &args, timeout_ms).await
+        }
+        Command::Run {
+            name,
+            args,
+            timeout_ms,
+        } => {
+            let Some(code) = host.scripts.source(&name) else {
+                bail!("no saved script named {name}")
+            };
+            exec(&host, code, &args, timeout_ms).await
+        }
         Command::Search { query } => {
-            print!("{}", upstreams.catalog().await.search(&query, 50));
-            upstreams.close().await;
+            print!("{}", host.upstreams.catalog().await.search(&query, 50));
+            host.upstreams.close().await;
             Ok(())
         }
         Command::Describe { names } => {
-            print!("{}", upstreams.catalog().await.describe(&names));
-            upstreams.close().await;
+            print!("{}", host.upstreams.catalog().await.describe(&names));
+            host.upstreams.close().await;
             Ok(())
         }
         Command::Scripts => {
-            println!("{}", scripts.listing());
+            println!("{}", host.scripts.listing());
             Ok(())
         }
         Command::Import {
@@ -109,6 +165,33 @@ async fn run(command: Command, config_path: PathBuf) -> Result<()> {
             Ok(())
         }
     }
+}
+
+async fn exec(host: &Arc<Host>, code: String, args: &str, timeout_ms: u64) -> Result<()> {
+    let args: serde_json::Value = serde_json::from_str(args).context("--args must be JSON")?;
+    let catalog = host.upstreams.catalog().await;
+    let outcome = engine::execute(
+        host.clone(),
+        catalog,
+        code,
+        args,
+        Duration::from_millis(timeout_ms),
+    )
+    .await;
+    host.upstreams.close().await;
+    if outcome.ok {
+        println!("{}", serde_json::to_string_pretty(&outcome.result)?);
+    } else {
+        println!("Error: {}", outcome.error.as_deref().unwrap_or("unknown"));
+    }
+    for line in &outcome.logs {
+        eprintln!("{line}");
+    }
+    eprintln!("({} calls, {} ms)", outcome.calls, outcome.elapsed_ms);
+    if !outcome.ok {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn import(
