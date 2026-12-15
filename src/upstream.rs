@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rmcp::model::CallToolRequestParams;
-use rmcp::service::RunningService;
+use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
@@ -291,7 +291,8 @@ async fn open(
         let config =
             StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
         ().serve(StreamableHttpClientTransport::from_config(config))
-            .await?
+            .await
+            .map_err(init_error)?
     } else if let Some(command) = &cfg.command {
         let cmd = tokio::process::Command::new(command).configure(|c| {
             c.args(&cfg.args).envs(&cfg.env);
@@ -306,12 +307,32 @@ async fn open(
         if let Some(stderr) = stderr {
             tail.spawn_reader(name, stderr);
         }
-        ().serve(transport).await?
+        ().serve(transport).await.map_err(init_error)?
     } else {
         bail!("needs either `command` or `url`");
     };
     let tools = client.list_all_tools().await?;
     Ok((client, tools))
+}
+
+/// Turns a failed handshake into a reason a model can act on.
+///
+/// rmcp's own text for a 401 is "Send message error Transport [<Rust type
+/// path>] error: Auth required, when send initialize request". This matches
+/// the error type (`is_authorization_required`), not the text. Any other
+/// transport failure keeps its cause but drops the type path.
+fn init_error(e: ClientInitializeError) -> anyhow::Error {
+    if e.is_authorization_required() {
+        return anyhow!(
+            "needs a sign-in (OAuth), which ptc doesn't support yet; add a token in ptc's config headers if the server accepts one"
+        );
+    }
+    match e {
+        ClientInitializeError::TransportError { error, context } => {
+            anyhow!("{}, when {context}", error.error)
+        }
+        other => anyhow!(other),
+    }
 }
 
 /// Hides secrets in text from a server before it reaches the model: bearer
@@ -411,6 +432,40 @@ mod tests {
             accepted.is_ok(),
             "https upstream never opened a connection; reqwest has no TLS backend"
         );
+    }
+
+    /// A 401 with a Bearer challenge becomes the readable sign-in reason, with
+    /// no Rust type path in it. Plain http, so no TLS is needed.
+    #[tokio::test]
+    async fn auth_required_becomes_a_readable_reason() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a local port");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let cfg = ServerConfig {
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            ..Default::default()
+        };
+        let err = connect("t", &cfg).await.map(|_| ()).expect_err("401");
+        server.abort();
+        let text = format!("{err:#}");
+        assert!(text.starts_with("needs a sign-in (OAuth)"), "{text}");
+        assert!(text.contains("config headers"), "{text}");
+        assert!(!text.contains("rmcp::"), "{text}");
     }
 
     /// A closed port fails as a connection error, not a hang or a panic.
