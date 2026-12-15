@@ -122,6 +122,13 @@ impl Config {
         }
         Ok(())
     }
+
+    /// Where saved scripts live.
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.scripts_dir
+            .clone()
+            .unwrap_or_else(|| home_dir().join("scripts"))
+    }
 }
 
 /// Where `import` reads MCP server definitions from.

@@ -7,6 +7,7 @@
 
 mod catalog;
 mod config;
+mod scripts;
 mod upstream;
 
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::config::{Config, ImportSource};
+use crate::scripts::Scripts;
 use crate::upstream::Upstreams;
 
 #[derive(Parser)]
@@ -44,6 +46,8 @@ enum Command {
         /// "namespace.tool" or "namespace".
         names: Vec<String>,
     },
+    /// List saved scripts.
+    Scripts,
     /// Copy MCP servers from Claude Code and/or Codex into ptc's config.
     Import {
         /// Where to read servers from.
@@ -79,6 +83,7 @@ fn main() -> Result<()> {
 async fn run(command: Command, config_path: PathBuf) -> Result<()> {
     let config = Config::load(&config_path)?;
     let upstreams = Upstreams::new(&config);
+    let scripts = Scripts::new(config.scripts_dir());
     match command {
         Command::Search { query } => {
             print!("{}", upstreams.catalog().await.search(&query, 50));
@@ -88,6 +93,10 @@ async fn run(command: Command, config_path: PathBuf) -> Result<()> {
         Command::Describe { names } => {
             print!("{}", upstreams.catalog().await.describe(&names));
             upstreams.close().await;
+            Ok(())
+        }
+        Command::Scripts => {
+            println!("{}", scripts.listing());
             Ok(())
         }
         Command::Import {
