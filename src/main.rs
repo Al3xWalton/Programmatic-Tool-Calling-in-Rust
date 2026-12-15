@@ -5,7 +5,9 @@
 //! script's result. `ptc serve` is the MCP server the coding agents connect
 //! to; the other subcommands run the same machinery from a terminal.
 
+mod catalog;
 mod config;
+mod upstream;
 
 use std::path::PathBuf;
 
@@ -13,6 +15,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::config::{Config, ImportSource};
+use crate::upstream::Upstreams;
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +33,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Search the tools of every configured MCP server.
+    Search {
+        /// Words to search for; empty lists namespaces.
+        #[arg(default_value = "")]
+        query: String,
+    },
+    /// Print TypeScript signatures for tools or namespaces.
+    Describe {
+        /// "namespace.tool" or "namespace".
+        names: Vec<String>,
+    },
     /// Copy MCP servers from Claude Code and/or Codex into ptc's config.
     Import {
         /// Where to read servers from.
@@ -64,7 +78,18 @@ fn main() -> Result<()> {
 
 async fn run(command: Command, config_path: PathBuf) -> Result<()> {
     let config = Config::load(&config_path)?;
+    let upstreams = Upstreams::new(&config);
     match command {
+        Command::Search { query } => {
+            print!("{}", upstreams.catalog().await.search(&query, 50));
+            upstreams.close().await;
+            Ok(())
+        }
+        Command::Describe { names } => {
+            print!("{}", upstreams.catalog().await.describe(&names));
+            upstreams.close().await;
+            Ok(())
+        }
         Command::Import {
             from,
             project,
