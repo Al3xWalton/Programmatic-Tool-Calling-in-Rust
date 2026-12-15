@@ -54,6 +54,8 @@ pub struct Catalog {
     pub tools: BTreeMap<String, ToolEntry>,
     /// Servers that couldn't be reached, with the reason.
     pub unavailable: BTreeMap<String, String>,
+    /// Servers switched off with `disabled = true` in ptc's config.
+    pub disabled: Vec<String>,
 }
 
 /// Turns any name into a valid JavaScript identifier.
@@ -150,6 +152,12 @@ impl Catalog {
                 "- scripts: saved scripts, e.g. scripts.my_script({{...}})"
             );
             self.write_unavailable(&mut out);
+            for server in &self.disabled {
+                let _ = writeln!(
+                    out,
+                    "! {server} is disabled in ptc's config (disabled = true); remove that line to use it"
+                );
+            }
             return out;
         }
         let mut scored: Vec<(usize, &ToolEntry)> = self

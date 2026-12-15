@@ -165,3 +165,30 @@ async fn saves_and_reuses_scripts() {
     let (ok, _) = call(&s, "delete_script", json!({ "name": "stock_of" })).await;
     assert!(ok);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_lists_disabled_servers() {
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-disabled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = TempDir(dir.clone());
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "scripts_dir = {:?}\n\n[servers.sleeper]\ncommand = \"true\"\ndisabled = true\n",
+            dir.join("scripts").display().to_string()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .arg("--config")
+        .arg(&config)
+        .args(["search", ""])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("sleeper is disabled in ptc's config"),
+        "{stdout}"
+    );
+}

@@ -96,14 +96,24 @@ enum Command {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Unavailable servers are already named in search results, so terminal
+    // commands stay silent about them. `serve` keeps one warn line per server
+    // because Claude Code stores an MCP server's stderr in its logs. rmcp is
+    // off by default: its ERROR/WARN lines repeat a failed server's error.
+    // PTC_LOG, when set, overrides both.
+    let default_filter = if matches!(cli.command, Command::Serve) {
+        "warn,rmcp=off"
+    } else {
+        "error,ptc::upstream=off,rmcp=off"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("PTC_LOG")
-                .unwrap_or_else(|_| "warn".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
     let config_path = config::config_path(cli.config.as_deref());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
