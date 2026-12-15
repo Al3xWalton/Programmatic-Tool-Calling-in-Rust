@@ -11,7 +11,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures = "0.3"
 http = "1"
-rmcp = { version = "3.15", features = ["client", "server", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "macros"] }
+rmcp = { version = "3.15", features = ["client", "server", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest", "macros"] }
 rquickjs = { version = "0.15", features = ["futures", "macro", "loader"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
