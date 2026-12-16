@@ -124,6 +124,9 @@ async fn serve(
     for problem in &loaded.problems {
         eprintln!("ptc: {problem}");
     }
+    for notice in &loaded.notices {
+        eprintln!("ptc: {notice}");
+    }
 
     let executor = Arc::new(QuickJsExecutor::new(QuickJsExecutorOptions {
         timeout,

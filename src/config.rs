@@ -52,6 +52,9 @@ pub struct ServerConfig {
 pub struct Loaded {
     pub servers: BTreeMap<String, ServerConfig>,
     pub problems: Vec<String>,
+    /// One line for each server whose name scripts see changed
+    /// (`aws-mcp` is `aws_mcp`). Not problems: the server is kept.
+    pub notices: Vec<String>,
 }
 
 /// Where the config lives: `--config`, else `PTC_CONFIG`, else
@@ -128,7 +131,43 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
                 .push(format!("{problem} (in {})", path.display())),
         }
     }
+    resolve_script_names(&mut loaded, path);
     Ok(loaded)
+}
+
+/// Scripts see a server under its name sanitized into a JavaScript identifier
+/// (`aws-mcp` is `aws_mcp`). Two servers can sanitize to the same identifier:
+/// the first by name order keeps it and the other is skipped, with a problem
+/// naming both. A rename that happens is noted, once per server.
+fn resolve_script_names(loaded: &mut Loaded, path: &Path) {
+    let mut taken: BTreeMap<String, String> = BTreeMap::new();
+    let mut dropped = Vec::new();
+    for name in loaded.servers.keys() {
+        let script = script_name(name);
+        if let Some(first) = taken.get(&script) {
+            loaded.problems.push(format!(
+                "server \"{name}\" skipped: scripts would see it as {script}, the same as server \"{first}\" (in {})",
+                path.display()
+            ));
+            dropped.push(name.clone());
+            continue;
+        }
+        if script != *name {
+            loaded.notices.push(format!(
+                "server \"{name}\" is available to scripts as {script}"
+            ));
+        }
+        taken.insert(script, name.clone());
+    }
+    for name in dropped {
+        loaded.servers.remove(&name);
+    }
+}
+
+/// The name scripts use for a server: Code Mode's own sanitizing, so the
+/// hub prefix, the durable global and `codemode.<server>_<tool>` agree.
+pub fn script_name(name: &str) -> String {
+    ptc::sanitize_tool_name(name)
 }
 
 /// A key under `[servers.<name>]` that looks like a misspelt
@@ -156,11 +195,6 @@ fn looks_like_approval_key(key: &str) -> bool {
 }
 
 fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
-    if !is_js_identifier(name) {
-        return Err(format!(
-            "server \"{name}\" skipped: its name must be a JavaScript identifier (letters, digits, _ and $, not starting with a digit)"
-        ));
-    }
     if server.requires_approval.iter().any(|t| t.trim().is_empty()) {
         return Err(format!(
             "server \"{name}\" skipped: `requires_approval` has an empty entry; list tool names, e.g. [\"create_issue\"]"
@@ -175,15 +209,6 @@ fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
             "server \"{name}\" skipped: it has both `command` and `url`; keep one"
         )),
     }
-}
-
-/// `^[a-zA-Z_$][a-zA-Z0-9_$]*$`
-fn is_js_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$');
-    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
 #[cfg(test)]
@@ -269,11 +294,40 @@ disabled = true
     }
 
     #[test]
-    fn a_bad_name_is_reported_and_skipped() {
-        let loaded = load_text("[servers.\"my-server\"]\ncommand = \"x\"\n[servers.\"1a\"]\ncommand = \"x\"\n[servers.ok_1]\ncommand = \"x\"\n").unwrap();
-        assert_eq!(loaded.servers.keys().collect::<Vec<_>>(), ["ok_1"]);
-        assert_eq!(loaded.problems.len(), 2);
-        assert!(loaded.problems[0].contains("1a") && loaded.problems[0].contains("test.toml"));
+    fn a_name_that_is_not_an_identifier_is_sanitized_and_noted() {
+        let loaded = load_text("[servers.\"aws-mcp\"]\ncommand = \"x\"\n[servers.\"1a\"]\ncommand = \"x\"\n[servers.ok_1]\ncommand = \"x\"\n").unwrap();
+        // The config name stays the key; scripts see script_name(key).
+        assert_eq!(
+            loaded.servers.keys().collect::<Vec<_>>(),
+            ["1a", "aws-mcp", "ok_1"]
+        );
+        assert!(loaded.problems.is_empty());
+        assert_eq!(
+            loaded.notices,
+            [
+                "server \"1a\" is available to scripts as _1a",
+                "server \"aws-mcp\" is available to scripts as aws_mcp"
+            ]
+        );
+        assert_eq!(script_name("aws-mcp"), "aws_mcp");
+    }
+
+    #[test]
+    fn two_names_that_sanitize_alike_keep_the_first_and_skip_the_other() {
+        let loaded = load_text(
+            "[servers.aws_mcp]\ncommand = \"x\"\n[servers.\"aws-mcp\"]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        // "aws-mcp" sorts before "aws_mcp", so it is the first.
+        assert_eq!(loaded.servers.keys().collect::<Vec<_>>(), ["aws-mcp"]);
+        assert_eq!(loaded.problems.len(), 1);
+        let p = &loaded.problems[0];
+        assert!(
+            p.contains("\"aws_mcp\" skipped")
+                && p.contains("\"aws-mcp\"")
+                && p.contains("test.toml")
+        );
+        assert_eq!(loaded.notices.len(), 1);
     }
 
     #[test]
@@ -298,7 +352,7 @@ disabled = true
 
     #[test]
     fn a_disabled_server_is_not_validated() {
-        let loaded = load_text("[servers.\"bad-name\"]\ndisabled = true\n").unwrap();
+        let loaded = load_text("[servers.\"bad name\"]\ndisabled = true\n").unwrap();
         assert!(loaded.servers.is_empty() && loaded.problems.is_empty());
     }
 

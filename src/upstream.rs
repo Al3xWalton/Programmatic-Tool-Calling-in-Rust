@@ -5,10 +5,11 @@
 //! and schemas unchanged. A call to `<server>.<tool>` goes to that server
 //! under the tool's own name.
 //!
-//! The prefix uses `.` (not `_`) so the split is exact: server names are
-//! JavaScript identifiers that may hold `_`, but never `.`. Code Mode's
+//! The prefix uses `.` (not `_`) so the split is exact: `<server>` is the
+//! config name sanitized into a JavaScript identifier (`aws-mcp` becomes
+//! `aws_mcp`), which may hold `_` but never `.`. Code Mode's
 //! `code_mcp_server` then sanitizes each name, so scripts see
-//! `codemode.<server>_<tool>(...)`.
+//! `codemode.<server>_<tool>(...)`. Messages for people keep the config name.
 //!
 //! A stdio server's stderr is inherited, so it appears on ptc's own stderr
 //! (never stdout, which belongs to the protocol) and a failed start explains
@@ -38,7 +39,7 @@ use ptc::executor_types::BoxFuture;
 use ptc::sanitize_tool_name;
 use serde_json::Value;
 
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, script_name};
 
 /// How long one server may take to start and list its tools.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -71,6 +72,7 @@ impl Hub {
         };
         for (name, client) in sorted(clients) {
             if let Some(tools) = list_tools(&name, &client).await {
+                let script = script_name(&name);
                 let wanted = approval_names(servers, &name);
                 let listed: Vec<&str> = tools.iter().map(|t| &*t.name).collect();
                 if report_unknown(&name, wanted, &listed) {
@@ -80,10 +82,10 @@ impl Hub {
                     if wanted.contains(&tool.name.to_string()) {
                         continue;
                     }
-                    tool.name = format!("{name}.{}", tool.name).into();
+                    tool.name = format!("{script}.{}", tool.name).into();
                     hub.tools.push(tool);
                 }
-                hub.clients.insert(name, client);
+                hub.clients.insert(script, client);
             }
         }
         hub
@@ -212,7 +214,8 @@ impl McpConnectionLike for UpstreamConnection {
     }
 }
 
-/// The connector for one configured server, named by its config name.
+/// The connector for one configured server, named as scripts see it: its
+/// config name sanitized into an identifier.
 struct UpstreamConnector {
     name: String,
     connection: Arc<UpstreamConnection>,
@@ -250,7 +253,7 @@ pub async fn connect_connectors(
 ) -> Vec<Arc<dyn CodemodeConnector>> {
     let mut connectors: Vec<Arc<dyn CodemodeConnector>> = Vec::new();
     for (name, client) in sorted(connect_clients(servers).await) {
-        if name == RESERVED_NAME {
+        if script_name(&name) == RESERVED_NAME {
             eprintln!(
                 "ptc: server \"{name}\" left out: \"{RESERVED_NAME}\" is reserved by Code Mode in --durable mode; rename it in the config"
             );
@@ -264,7 +267,7 @@ pub async fn connect_connectors(
             }
             connectors.push(Arc::new(McpConnectorHost::new(UpstreamConnector {
                 requires_approval: wanted.iter().map(|t| sanitize_tool_name(t)).collect(),
-                name,
+                name: script_name(&name),
                 connection: Arc::new(connection),
             })));
         }

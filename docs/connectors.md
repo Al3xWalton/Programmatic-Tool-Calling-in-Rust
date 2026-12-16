@@ -415,7 +415,7 @@ headers = { Authorization = "Bearer <token>" }
 | `disabled` | Set `true` to skip the entry. |
 | `requires_approval` | Tool names that need approval, as the server lists them. See [approvals](approvals.md). |
 
-Set exactly one of `command` and `url`. The name after `servers.` must be a JavaScript identifier, and in `--durable` mode it can't be `codemode`.
+Set exactly one of `command` and `url`. The name after `servers.` is sanitized into a JavaScript identifier for scripts (`aws-mcp` becomes `aws_mcp`; ptc notes the change on stderr, and if two names sanitize alike the first by name order is kept). In `--durable` mode the result can't be `codemode`.
 
 An entry that is wrong is skipped, with one line on stderr, and the rest carry on. That covers a bad name, both or neither of `command` and `url`, a server that fails to start or list its tools, and a misspelt or unknown `requires_approval` (see [approvals](approvals.md)). A config file that isn't valid TOML, or has a wrongly typed value under `[servers]`, is different: it stops `ptc serve` with an error that names the line.
 

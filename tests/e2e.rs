@@ -129,6 +129,38 @@ async fn lists_one_code_tool_that_declares_the_demo_tools() {
     }
 }
 
+fn hyphenated_config() -> String {
+    format!(
+        "[servers.\"demo-server\"]\ncommand = {:?}\n",
+        demo_server().display().to_string()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hyphenated_server_name_is_called_with_underscores() {
+    let s = start("hyphen", &hyphenated_config()).await;
+    let tools = s.client.list_all_tools().await.expect("list");
+    let description = tools[0].description.as_deref().unwrap_or_default();
+    assert!(description.contains("demo_server_add"), "{description}");
+    let (is_error, text) = run(
+        &s,
+        "async () => (await codemode.demo_server_add({ a: 4, b: 5 })).sum",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "9");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_a_hyphenated_server_name_is_a_global_with_underscores() {
+    let s = start_durable("d-hyphen", &hyphenated_config()).await;
+    let (is_error, text) = run(&s, "async () => await demo_server.add({ a: 4, b: 5 })").await;
+    assert!(!is_error, "{text}");
+    let value: Value = serde_json::from_str(&text).expect("json reply");
+    assert_eq!(value["status"], "completed", "{text}");
+    assert_eq!(value["result"], json!({"sum": 9}), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn chains_two_tools_in_one_run() {
     let s = start("chain", &demo_config()).await;
