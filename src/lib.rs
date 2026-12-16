@@ -13,7 +13,7 @@ pub mod tool_types;
 pub mod truncate;
 pub mod utils;
 
-pub use executor::{ToolDispatcher, ToolProvider};
+pub use executor::{QuickJsExecutor, QuickJsExecutorOptions, ToolDispatcher, ToolProvider};
 pub use executor_types::{
     ConnectorBinding, ExecuteOptions, ExecuteResult, Executor, ResolvedProvider,
 };

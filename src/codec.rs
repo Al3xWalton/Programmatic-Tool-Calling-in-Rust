@@ -65,12 +65,12 @@ const FORGIVING: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
-fn bytes_to_base64(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_base64(bytes: &[u8]) -> String {
     // Rust port: `btoa` over a binary string is standard base64 with padding.
     STANDARD.encode(bytes)
 }
 
-fn base64_to_bytes(b64: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_to_bytes(b64: &str) -> Result<Vec<u8>, String> {
     // Rust port: `atob`, with the DOMException message browsers give.
     let invalid = || "The string to be decoded is not correctly encoded.".to_string();
     // Remove ASCII whitespace (tab, LF, FF, CR, space).
