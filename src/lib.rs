@@ -4,6 +4,8 @@
 //! Modules are added as they are ported.
 
 pub mod codec;
+pub mod normalize;
 pub mod utils;
 
+pub use normalize::normalize_code;
 pub use utils::sanitize_tool_name;
