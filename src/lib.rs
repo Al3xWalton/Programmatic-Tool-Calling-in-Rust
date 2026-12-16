@@ -27,5 +27,6 @@ pub use json_schema_types::{
 pub use normalize::normalize_code;
 pub use resolve::resolve_provider;
 pub use run_code::run_code;
+pub use tool_types::{ToolDescriptor, ToolDescriptors, generate_types};
 pub use truncate::{TruncateOptions, truncate_response, truncate_result};
 pub use utils::sanitize_tool_name;
