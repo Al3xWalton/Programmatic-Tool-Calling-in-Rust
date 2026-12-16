@@ -3,6 +3,7 @@
 //!
 //! Modules are added as they are ported.
 
+pub mod codec;
 pub mod utils;
 
 pub use utils::sanitize_tool_name;
