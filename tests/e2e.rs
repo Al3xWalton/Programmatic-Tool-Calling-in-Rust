@@ -162,6 +162,25 @@ async fn durable_a_hyphenated_server_name_is_a_global_with_underscores() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_plain_description_puts_the_instructions_before_the_types() {
+    let s = start("desc-order", &demo_config()).await;
+    let tools = s.client.list_all_tools().await.expect("list");
+    let d = tools[0].description.as_deref().unwrap_or_default();
+    assert!(d.starts_with("Execute code to achieve a goal."), "{d}");
+    let available = d.find("Available:\n").expect("Available: present");
+    let instructions = d
+        .find("Write an async arrow function")
+        .expect("instructions");
+    let convention = d
+        .find("codemode.<server>_<tool>(input)")
+        .expect("convention");
+    let example = d.find("codemode.demo_").expect("example uses a real tool");
+    assert!(instructions < available && convention < available && example < available);
+    assert!(d[available..].contains("demo_add"), "{d}");
+    assert!(!d[..available].contains("{{"), "{d}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chains_two_tools_in_one_run() {
     let s = start("chain", &demo_config()).await;
     let (is_error, text) = run(

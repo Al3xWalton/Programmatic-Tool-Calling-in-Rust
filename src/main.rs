@@ -145,7 +145,7 @@ async fn serve(
     let server = code_mcp_server(CodeMcpServerOptions {
         server: hub,
         executor,
-        description: None,
+        description: Some(PLAIN_DESCRIPTION.to_string()),
     })
     .await
     .map_err(|e| anyhow!(e))
@@ -153,6 +153,23 @@ async fn serve(
 
     serve_stdio(server).await
 }
+
+// ptc deviation from Code Mode's default template (mcp.rs `CODE_DESCRIPTION`):
+// the same sentences, but with the instructions and `{{example}}` first and
+// the generated `{{types}}` last. With hundreds of tools `{{types}}` runs to
+// hundreds of KB, the client cuts a description that long, and the model
+// never saw how to call the tools. Plain mode only; durable has its own.
+const PLAIN_DESCRIPTION: &str = "Execute code to achieve a goal.
+
+Write an async arrow function in JavaScript that returns the result.
+Do NOT use TypeScript syntax \u{2014} no type annotations, interfaces, or generics.
+Do NOT define named functions then call them \u{2014} just write the arrow function body directly.
+Tools are called as codemode.<server>_<tool>(input), each taking one input object; the names are listed below.
+
+{{example}}
+
+Available:
+{{types}}";
 
 /// Serves `handler` on stdio until the client leaves.
 async fn serve_stdio<H: rmcp::ServerHandler>(handler: H) -> Result<()> {
