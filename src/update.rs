@@ -22,14 +22,12 @@ pub const STEPS_URL: &str =
 /// The command that updates, for agents to run in a terminal.
 pub const ONE_COMMAND: &str = "ptc update --apply";
 
-/// The steps an agent follows to update, built in so `--json` is complete.
-const STEPS: &str = "\
-1. Run `ptc update` to see whether a newer version is on GitHub.
-2. Run `ptc update --apply` in a terminal. It refuses a clone with uncommitted
-   changes, on another branch or on a detached HEAD; then it runs
-   `git pull --ff-only origin main` and `make install`.
-3. Reconnect the ptc MCP server in your agent to load the new build.
-";
+/// The prompt an agent is given to update ptc; the README carries the same text.
+pub const UPDATE_PROMPT: &str = "Update the Programmatic Tool Calling in Rust (ptc) CLI and its MCP server to the newest version by following https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/UPDATE.md";
+
+/// The steps an agent follows to update: the whole of UPDATE.md, built in at
+/// compile time so `--json` is complete without a network read.
+const UPDATE_STEPS: &str = include_str!("../UPDATE.md");
 
 /// How long one git call may run before it is killed.
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -76,7 +74,7 @@ pub struct Status {
 pub struct Report {
     pub latest_steps_url: &'static str,
     pub one_command: &'static str,
-    pub prompt: String,
+    pub prompt: &'static str,
     pub status: Status,
     pub steps: &'static str,
 }
@@ -85,11 +83,9 @@ pub fn report(status: Status) -> Report {
     Report {
         latest_steps_url: STEPS_URL,
         one_command: ONE_COMMAND,
-        prompt: format!(
-            "Update ptc, the Rust port of Cloudflare's Code Mode, to the newest version by following {STEPS_URL}"
-        ),
+        prompt: UPDATE_PROMPT,
         status,
-        steps: STEPS,
+        steps: UPDATE_STEPS,
     }
 }
 
@@ -761,7 +757,19 @@ mod tests {
             ]
         );
         assert_eq!(value["one_command"], "ptc update --apply");
+        assert_eq!(value["prompt"], UPDATE_PROMPT);
         assert!(value["prompt"].as_str().unwrap().ends_with(STEPS_URL));
         assert!(value["steps"].as_str().unwrap().contains("make install"));
+    }
+
+    #[test]
+    fn the_readme_carries_the_update_prompt() {
+        let readme = include_str!("../README.md");
+        assert!(
+            readme.contains(UPDATE_PROMPT),
+            "README update prompt differs"
+        );
+        assert!(UPDATE_STEPS.contains("make install"));
+        assert!(UPDATE_STEPS.contains("ptc update --apply"));
     }
 }

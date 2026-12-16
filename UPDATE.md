@@ -108,6 +108,6 @@ clone.
 The running `ptc` MCP server is still the old version. Tell the user to
 restart or reconnect their client (in Claude Code: `/mcp`, then reconnect
 `ptc`). Once reconnected, call the `code` tool with `async () => 1 + 1`: it
-should return `2`.
+should return `2` (in `--durable` mode, a JSON object whose `result` is `2`).
 
 Tell the user the update is done, and summarise the changes from step 2.
