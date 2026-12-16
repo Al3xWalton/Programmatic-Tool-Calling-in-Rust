@@ -20,8 +20,10 @@ oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_parser = "0.163.0"
 oxc_span = "0.163.0"
+rquickjs = { version = "0.15.0", features = ["futures", "macro", "loader"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 # Dependencies land in their own build(deps) commit, before the code that
 # uses them (Documentation/Git.md), so this lint would warn in between.
