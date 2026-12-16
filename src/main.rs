@@ -4,6 +4,8 @@
 //! `config` and `upstream` are modules of the binary, not the library: they
 //! are ptc's own, not part of Code Mode's API.
 
+#[allow(dead_code)] // wired in by `ptc auth` and `ptc serve` in the next stages
+mod auth;
 mod build;
 mod config;
 mod durable;
