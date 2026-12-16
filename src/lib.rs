@@ -13,6 +13,7 @@ pub mod normalize;
 pub mod resolve;
 pub mod run_code;
 pub mod shared;
+pub mod snippet;
 pub mod tool;
 pub mod tool_types;
 pub mod truncate;
@@ -30,6 +31,7 @@ pub use normalize::normalize_code;
 pub use resolve::resolve_provider;
 pub use run_code::run_code;
 pub use shared::{CodeInput, CodeOutput, CreateCodeToolOptions};
+pub use snippet::{SaveSnippetOptions, Snippet};
 // Rust port: `tool::resolve_provider` (ai.ts's schema-validating one) is not
 // re-exported: it would clash with `resolve::resolve_provider`, which
 // index.ts exports. It stays at `ptc::tool::resolve_provider`.
