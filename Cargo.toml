@@ -1,8 +1,14 @@
 [package]
 name = "ptc"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust"
+readme = "README.md"
+keywords = ["mcp", "code-mode", "quickjs", "tool-calling", "agents"]
+categories = ["command-line-utilities", "development-tools"]
+rust-version = "1.100.1"
+publish = false
 description = "A program that lets a model call tools by writing code, inspired by Cloudflare's Code Mode"
 
 [lib]
