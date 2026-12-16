@@ -19,10 +19,13 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 
+use indexmap::IndexMap;
 use serde_json::Value;
 
-use crate::js::{json_stringify, number_to_string};
-use crate::utils::{escape_js_doc, escape_string_literal, quote_prop};
+use crate::js::{js_trim, json_stringify, number_to_string};
+use crate::utils::{
+    escape_js_doc, escape_string_literal, quote_prop, sanitize_tool_name, to_pascal_case,
+};
 
 /// The state threaded through a conversion.
 ///
@@ -203,6 +206,25 @@ fn array_type_string(
 /// `object_type_string`): a string schema converts to `unknown`.
 static CHARACTER_SCHEMA: Value = Value::String(String::new());
 
+/// `Object.entries(value)` for a truthy value.
+// Rust port: `Object.entries` also accepts an array (index keys) and a string
+// (one entry per UTF-16 unit, whose value is a one-character string, that is a
+// schema converting to `unknown`); a number or `true` has none.
+fn object_entries(properties: &Value) -> Vec<(String, &Value)> {
+    match properties {
+        Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Value::String(s) => (0..s.encode_utf16().count())
+            .map(|i| (i.to_string(), &CHARACTER_SCHEMA))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// `desc.replace(/\r?\n/g, " ")`. A lone `\r` is kept.
 fn replace_newlines(text: &str) -> String {
     text.replace("\r\n", " ").replace('\n', " ")
@@ -215,21 +237,7 @@ fn object_type_string(
     next_ctx: &ConversionContext,
 ) -> Result<String, String> {
     // `schema.properties || {}`, then `Object.entries(props)`.
-    // Rust port: `Object.entries` also accepts an array (index keys) and a
-    // string (one entry per UTF-16 unit, whose value is a one-character string,
-    // that is a schema converting to `unknown`); a number or `true` has none.
-    let entries: Vec<(String, &Value)> = match kw_truthy(schema, "properties") {
-        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v)).collect(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i.to_string(), v))
-            .collect(),
-        Some(Value::String(s)) => (0..s.encode_utf16().count())
-            .map(|i| (i.to_string(), &CHARACTER_SCHEMA))
-            .collect(),
-        _ => Vec::new(),
-    };
+    let entries = kw_truthy(schema, "properties").map_or_else(Vec::new, object_entries);
 
     // `new Set(schema.required || [])`: an array gives its members, a string
     // gives its characters, and any other truthy value is not iterable.
@@ -514,6 +522,141 @@ pub fn json_schema_to_type(schema: &Value, type_name: &str) -> Result<String, St
     };
     let type_body = json_schema_to_type_string(schema, "", &ctx)?;
     Ok(format!("type {type_name} = {type_body}"))
+}
+
+/// `String(value)` as a template literal formats it.
+fn js_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => number_to_string(n.as_f64().unwrap_or(f64::NAN)),
+        Value::String(s) => s.clone(),
+        // `Array.prototype.toString` joins with "," and prints `null` as "".
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                if item.is_null() {
+                    String::new()
+                } else {
+                    js_to_string(item)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// Extract field descriptions from a JSON Schema's properties.
+// Rust port: the TypeScript returns a `Record<string, string>`; this is a list
+// of pairs in `Object.entries` order. A `description` that is not a string is
+// kept as is by the TypeScript and formatted by a template literal later, so
+// it is formatted here with `js_to_string`. Nothing here can throw: only an
+// object has keywords to read (`typeof propSchema === "object"`), and a
+// `__proto__` field name does not become an own key of a plain object.
+fn extract_json_schema_descriptions(schema: &Value) -> Vec<(String, String)> {
+    let mut descriptions = Vec::new();
+    if let Some(properties) = kw_truthy(schema, "properties") {
+        for (field_name, prop_schema) in object_entries(properties) {
+            if let Some(description) = kw_truthy(prop_schema, "description")
+                && field_name != "__proto__"
+            {
+                descriptions.push((field_name, js_to_string(description)));
+            }
+        }
+    }
+    descriptions
+}
+
+/// A tool descriptor using plain JSON Schema (no Zod or AI SDK dependency).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonSchemaToolDescriptor {
+    pub description: Option<String>,
+    pub input_schema: Value,
+    pub output_schema: Option<Value>,
+}
+
+// Rust port: a `Record` keeps insertion order, as an `IndexMap` does (JavaScript
+// lists integer-like names first, as noted at the top of this module).
+pub type JsonSchemaToolDescriptors = IndexMap<String, JsonSchemaToolDescriptor>;
+
+/// Generate TypeScript type definitions from tool descriptors with JSON Schema.
+/// This function has NO dependency on the AI SDK or Zod — it works purely with
+/// JSON Schema objects.
+///
+/// Use this when you have raw JSON Schema (e.g. from OpenAPI specs, MCP tool
+/// definitions, etc.) and don't need the AI SDK.
+pub fn generate_types_from_json_schema(tools: &JsonSchemaToolDescriptors) -> String {
+    let mut available_tools = String::new();
+    let mut available_types = String::new();
+
+    for (tool_name, tool) in tools {
+        let safe_name = sanitize_tool_name(tool_name);
+        let type_name = to_pascal_case(&safe_name);
+
+        // The `try` block. Rust port: the TypeScript's `catch` also covers the
+        // later string work, but that cannot throw here (`description` is a
+        // string), so only the conversions are fallible.
+        let converted = json_schema_to_type(&tool.input_schema, &format!("{type_name}Input"))
+            .and_then(|input_type| {
+                let output_type = match tool.output_schema.as_ref().filter(|v| truthy(v)) {
+                    Some(output_schema) => {
+                        json_schema_to_type(output_schema, &format!("{type_name}Output"))?
+                    }
+                    None => format!("type {type_name}Output = unknown"),
+                };
+                Ok((input_type, output_type))
+            });
+
+        match converted {
+            Ok((input_type, output_type)) => {
+                available_types.push_str(&format!("\n{}", js_trim(&input_type)));
+                available_types.push_str(&format!("\n{}", js_trim(&output_type)));
+
+                let param_lines = extract_json_schema_descriptions(&tool.input_schema)
+                    .into_iter()
+                    .map(|(field_name, desc)| format!("@param input.{field_name} - {desc}"));
+                let mut jsdoc_lines: Vec<String> = Vec::new();
+                match tool.description.as_deref().map(js_trim) {
+                    Some(description) if !description.is_empty() => {
+                        jsdoc_lines.push(escape_js_doc(&replace_newlines(description)));
+                    }
+                    _ => jsdoc_lines.push(escape_js_doc(tool_name)),
+                }
+                for pd in param_lines {
+                    jsdoc_lines.push(escape_js_doc(&replace_newlines(&pd)));
+                }
+
+                let jsdoc_body = jsdoc_lines
+                    .iter()
+                    .map(|l| format!("\t * {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                available_tools.push_str(&format!("\n\t/**\n{jsdoc_body}\n\t */"));
+                available_tools.push_str(&format!(
+                    "\n\t{safe_name}: (input: {type_name}Input) => Promise<{type_name}Output>;"
+                ));
+                available_tools.push('\n');
+            }
+            Err(_) => {
+                available_types.push_str(&format!("\ntype {type_name}Input = unknown"));
+                available_types.push_str(&format!("\ntype {type_name}Output = unknown"));
+
+                available_tools.push_str(&format!(
+                    "\n\t/**\n\t * {}\n\t */",
+                    escape_js_doc(tool_name)
+                ));
+                available_tools.push_str(&format!(
+                    "\n\t{safe_name}: (input: {type_name}Input) => Promise<{type_name}Output>;"
+                ));
+                available_tools.push('\n');
+            }
+        }
+    }
+
+    let available_tools = format!("\ndeclare const codemode: {{{available_tools}}}");
+
+    js_trim(&format!("\n{available_types}\n{available_tools}\n  ")).to_string()
 }
 
 #[cfg(test)]
@@ -861,6 +1004,1204 @@ mod tests {
         }
     }
 
+    fn tool(
+        description: Option<&str>,
+        input_schema: Value,
+        output_schema: Option<Value>,
+    ) -> JsonSchemaToolDescriptor {
+        JsonSchemaToolDescriptor {
+            description: description.map(str::to_string),
+            input_schema,
+            output_schema,
+        }
+    }
+
+    fn generate(tools: Vec<(&str, JsonSchemaToolDescriptor)>) -> String {
+        let tools: JsonSchemaToolDescriptors = tools
+            .into_iter()
+            .map(|(name, tool)| (name.to_string(), tool))
+            .collect();
+        generate_types_from_json_schema(&tools)
+    }
+
+    /// One tool with the description "Test" and no output schema.
+    fn generate_one(name: &str, input_schema: Value) -> String {
+        generate(vec![(name, tool(Some("Test"), input_schema, None))])
+    }
+
+    mod generate_types_from_json_schema {
+        use super::*;
+
+        #[test]
+        fn generates_types_for_a_single_tool_with_descriptions() {
+            let result = generate(vec![(
+                "getWeather",
+                tool(
+                    Some("Get weather for a city"),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "city": { "type": "string", "description": "City name" },
+                            "units": { "type": "string", "enum": ["celsius", "fahrenheit"] }
+                        },
+                        "required": ["city"]
+                    }),
+                    None,
+                ),
+            )]);
+
+            assert_eq!(
+                result,
+                [
+                    "type GetWeatherInput = {",
+                    "    /** City name */",
+                    "    city: string;",
+                    "    units?: \"celsius\" | \"fahrenheit\";",
+                    "}",
+                    "type GetWeatherOutput = unknown",
+                    "",
+                    "declare const codemode: {",
+                    "\t/**",
+                    "\t * Get weather for a city",
+                    "\t * @param input.city - City name",
+                    "\t */",
+                    "\tgetWeather: (input: GetWeatherInput) => Promise<GetWeatherOutput>;",
+                    "}"
+                ]
+                .join("\n")
+            );
+        }
+
+        #[test]
+        fn generates_types_for_multiple_tools_with_name_sanitization() {
+            let result = generate(vec![
+                (
+                    "search",
+                    tool(
+                        Some("Search for items"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "limit": { "type": "number" }
+                            },
+                            "required": ["query"]
+                        }),
+                        None,
+                    ),
+                ),
+                (
+                    "get-item",
+                    tool(
+                        Some("Get an item by ID"),
+                        json!({
+                            "type": "object",
+                            "properties": { "id": { "type": "string" } },
+                            "required": ["id"]
+                        }),
+                        None,
+                    ),
+                ),
+            ]);
+
+            assert_eq!(
+                result,
+                [
+                    "type SearchInput = {",
+                    "    query: string;",
+                    "    limit?: number;",
+                    "}",
+                    "type SearchOutput = unknown",
+                    "type GetItemInput = {",
+                    "    id: string;",
+                    "}",
+                    "type GetItemOutput = unknown",
+                    "",
+                    "declare const codemode: {",
+                    "\t/**",
+                    "\t * Search for items",
+                    "\t */",
+                    "\tsearch: (input: SearchInput) => Promise<SearchOutput>;",
+                    "",
+                    "\t/**",
+                    "\t * Get an item by ID",
+                    "\t */",
+                    "\tget_item: (input: GetItemInput) => Promise<GetItemOutput>;",
+                    "}"
+                ]
+                .join("\n")
+            );
+        }
+
+        #[test]
+        fn generates_typed_output_schemas_when_provided() {
+            let result = generate(vec![(
+                "getUser",
+                tool(
+                    Some("Get a user"),
+                    json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "string" } },
+                        "required": ["id"]
+                    }),
+                    Some(json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "email": { "type": "string" }
+                        },
+                        "required": ["name", "email"]
+                    })),
+                ),
+            )]);
+
+            assert_eq!(
+                result,
+                [
+                    "type GetUserInput = {",
+                    "    id: string;",
+                    "}",
+                    "type GetUserOutput = {",
+                    "    name: string;",
+                    "    email: string;",
+                    "}",
+                    "",
+                    "declare const codemode: {",
+                    "\t/**",
+                    "\t * Get a user",
+                    "\t */",
+                    "\tgetUser: (input: GetUserInput) => Promise<GetUserOutput>;",
+                    "}"
+                ]
+                .join("\n")
+            );
+        }
+
+        #[test]
+        fn preserves_nullable_array_items_in_tool_inputs_and_outputs() {
+            let schema = json!({
+                "type": "array",
+                "items": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+            });
+            let result = generate(vec![("echo", tool(None, schema.clone(), Some(schema)))]);
+
+            assert!(result.contains("type EchoInput = Array<string | null>"));
+            assert!(result.contains("type EchoOutput = Array<string | null>"));
+        }
+
+        #[test]
+        fn handles_an_empty_tool_set() {
+            assert_eq!(
+                generate_types_from_json_schema(&JsonSchemaToolDescriptors::new()),
+                "declare const codemode: {}"
+            );
+        }
+
+        #[test]
+        fn generates_types_from_mcp_style_tool_definitions() {
+            let result = generate(vec![
+                (
+                    "create_issue",
+                    tool(
+                        Some("Create a GitHub issue"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "owner": { "type": "string", "description": "Repository owner" },
+                                "repo": { "type": "string", "description": "Repository name" },
+                                "title": { "type": "string", "description": "Issue title" },
+                                "body": { "type": "string", "description": "Issue body" },
+                                "labels": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "Labels to add"
+                                }
+                            },
+                            "required": ["owner", "repo", "title"]
+                        }),
+                        None,
+                    ),
+                ),
+                (
+                    "list_issues",
+                    tool(
+                        Some("List issues in a repository"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "owner": { "type": "string" },
+                                "repo": { "type": "string" },
+                                "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                                "per_page": { "type": "number" }
+                            },
+                            "required": ["owner", "repo"]
+                        }),
+                        None,
+                    ),
+                ),
+            ]);
+
+            assert_eq!(
+                result,
+                [
+                    "type CreateIssueInput = {",
+                    "    /** Repository owner */",
+                    "    owner: string;",
+                    "    /** Repository name */",
+                    "    repo: string;",
+                    "    /** Issue title */",
+                    "    title: string;",
+                    "    /** Issue body */",
+                    "    body?: string;",
+                    "    /** Labels to add */",
+                    "    labels?: Array<string>;",
+                    "}",
+                    "type CreateIssueOutput = unknown",
+                    "type ListIssuesInput = {",
+                    "    owner: string;",
+                    "    repo: string;",
+                    "    state?: \"open\" | \"closed\" | \"all\";",
+                    "    per_page?: number;",
+                    "}",
+                    "type ListIssuesOutput = unknown",
+                    "",
+                    "declare const codemode: {",
+                    "\t/**",
+                    "\t * Create a GitHub issue",
+                    "\t * @param input.owner - Repository owner",
+                    "\t * @param input.repo - Repository name",
+                    "\t * @param input.title - Issue title",
+                    "\t * @param input.body - Issue body",
+                    "\t * @param input.labels - Labels to add",
+                    "\t */",
+                    "\tcreate_issue: (input: CreateIssueInput) => Promise<CreateIssueOutput>;",
+                    "",
+                    "\t/**",
+                    "\t * List issues in a repository",
+                    "\t */",
+                    "\tlist_issues: (input: ListIssuesInput) => Promise<ListIssuesOutput>;",
+                    "}"
+                ]
+                .join("\n")
+            );
+        }
+    }
+
+    // The JSON Schema half of schema-conversion.test.ts. Its `testBoth` helper
+    // runs each case once with a `jsonSchema()` wrapper and once with Zod; the
+    // JSON Schema runs go through `generate_types_from_json_schema`.
+    mod schema_conversion {
+        use super::*;
+
+        mod basic_types {
+            use super::*;
+
+            // Rust port: not ported: the "(Zod)" twins of these tests: Zod has no
+            // Rust counterpart; the JSON Schema twins make the same assertions.
+            // (5 twins.)
+
+            #[test]
+            fn simple_object_with_required_field_json_schema() {
+                let result = generate(vec![(
+                    "getUser",
+                    tool(
+                        Some("Get a user"),
+                        json!({
+                            "type": "object",
+                            "properties": { "id": { "type": "string" } },
+                            "required": ["id"]
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("type GetUserInput"));
+                assert!(result.contains("id: string;"));
+                assert!(result.contains("type GetUserOutput = unknown"));
+            }
+
+            #[test]
+            fn nested_objects_json_schema() {
+                let result = generate(vec![(
+                    "createOrder",
+                    tool(
+                        Some("Create an order"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "user": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "email": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("user?:"));
+                assert!(result.contains("name?: string;"));
+                assert!(result.contains("email?: string;"));
+            }
+
+            #[test]
+            fn arrays_json_schema() {
+                let result = generate(vec![(
+                    "search",
+                    tool(
+                        Some("Search"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "tags": { "type": "array", "items": { "type": "string" } }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("tags?: Array<string>;"));
+            }
+
+            #[test]
+            fn string_enums_json_schema() {
+                let result = generate(vec![(
+                    "sort",
+                    tool(
+                        Some("Sort items"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "order": { "type": "string", "enum": ["asc", "desc"] }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("\"asc\" | \"desc\""));
+            }
+
+            #[test]
+            fn required_vs_optional_fields_json_schema() {
+                let result = generate(vec![(
+                    "query",
+                    tool(
+                        Some("Query data"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string" },
+                                "limit": { "type": "number" }
+                            },
+                            "required": ["query"]
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("query: string;"));
+                assert!(result.contains("limit?: number;"));
+            }
+        }
+
+        mod descriptions_and_js_doc {
+            use super::*;
+
+            // Rust port: not ported: the "(Zod)" twins of these tests: Zod has no
+            // Rust counterpart; the JSON Schema twins make the same assertions.
+            // (3 twins.)
+
+            #[test]
+            fn field_descriptions_in_js_doc_and_param_json_schema() {
+                let result = generate(vec![(
+                    "search",
+                    tool(
+                        Some("Search the web"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string", "description": "Search query" },
+                                "limit": { "type": "number", "description": "Max results" }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("/** Search query */"));
+                assert!(result.contains("/** Max results */"));
+                assert!(result.contains("@param input.query - Search query"));
+                assert!(result.contains("@param input.limit - Max results"));
+            }
+
+            #[test]
+            fn newline_normalization_in_tool_descriptions_json_schema() {
+                let result = generate(vec![(
+                    "test",
+                    tool(
+                        Some("Tool that does\nmultiple things\r\non multiple lines"),
+                        json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("Tool that does multiple things on multiple lines"));
+            }
+
+            #[test]
+            fn newline_normalization_in_field_descriptions_json_schema() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "field": {
+                                "type": "string",
+                                "description": "Line one\nLine two\r\nLine three"
+                            }
+                        }
+                    }),
+                );
+                assert!(result.contains("/** Line one Line two Line three */"));
+                assert!(!result.contains("Line one\n"));
+            }
+
+            #[test]
+            fn escapes_in_property_descriptions_json_only() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "field": {
+                                "type": "string",
+                                "description": "Value like */ can break comments"
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("*\\/"));
+                assert!(!result.contains("/** Value like */ can"));
+            }
+
+            #[test]
+            fn escapes_in_tool_descriptions_json_only() {
+                let result = generate(vec![(
+                    "test",
+                    tool(
+                        Some("A tool with */ in description"),
+                        json!({ "type": "object", "properties": { "x": { "type": "string" } } }),
+                        None,
+                    ),
+                )]);
+
+                assert!(result.contains("*\\/"));
+                // `/\* A tool with \*\/ in/` has no match.
+                assert!(!result.contains("* A tool with */ in"));
+            }
+
+            #[test]
+            fn uses_multi_line_js_doc_when_both_description_and_format_are_present_json_only() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "email": {
+                                "type": "string",
+                                "description": "User email address",
+                                "format": "email"
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("* User email address"));
+                assert!(result.contains("* @format email"));
+                assert!(!result.contains("/** User email address @format email */"));
+            }
+
+            #[test]
+            fn uses_single_line_js_doc_when_only_format_is_present_json_only() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "string", "format": "uuid" } }
+                    }),
+                );
+
+                assert!(result.contains("/** @format uuid */"));
+            }
+        }
+
+        mod unions_and_intersections {
+            use super::*;
+
+            // Rust port: not ported: the "(Zod)" twins of these tests: Zod has no
+            // Rust counterpart; the JSON Schema twins make the same assertions.
+            // (2 twins.)
+
+            #[test]
+            fn any_of_union_types_json_schema() {
+                let result = generate(vec![(
+                    "getValue",
+                    tool(
+                        Some("Get value"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "value": { "anyOf": [{ "type": "string" }, { "type": "number" }] }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+                assert!(result.contains("string | number"));
+            }
+
+            #[test]
+            fn nullable_field_via_any_of_with_null_json_schema() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "name": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+                        }
+                    }),
+                );
+                assert!(result.contains("string | null"));
+            }
+
+            #[test]
+            fn handles_all_of_intersection_types_json_only() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "val": {
+                                "allOf": [
+                                    { "type": "object", "properties": { "a": { "type": "string" } } },
+                                    { "type": "object", "properties": { "b": { "type": "number" } } }
+                                ]
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains(" & "));
+                assert!(result.contains("a?: string;"));
+                assert!(result.contains("b?: number;"));
+            }
+
+            #[test]
+            fn handles_one_of_union_types_with_3_members_json_only() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "val": {
+                                "oneOf": [
+                                    { "type": "string" },
+                                    { "type": "number" },
+                                    { "type": "boolean" }
+                                ]
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("string | number | boolean"));
+            }
+        }
+
+        mod output_schemas {
+            use super::*;
+
+            // Rust port: not ported: the "(Zod)" twins of these tests: Zod has no
+            // Rust counterpart; the JSON Schema twins make the same assertions.
+            // (2 twins.)
+
+            #[test]
+            fn typed_output_schema_json_schema() {
+                let result = generate(vec![(
+                    "getWeather",
+                    tool(
+                        Some("Get weather"),
+                        json!({ "type": "object", "properties": { "city": { "type": "string" } } }),
+                        Some(json!({
+                            "type": "object",
+                            "properties": {
+                                "temperature": { "type": "number" },
+                                "conditions": { "type": "string" }
+                            }
+                        })),
+                    ),
+                )]);
+                assert!(result.contains("type GetWeatherOutput"));
+                assert!(!result.contains("GetWeatherOutput = unknown"));
+                assert!(result.contains("temperature?: number;"));
+                assert!(result.contains("conditions?: string;"));
+            }
+
+            #[test]
+            fn complex_input_output_schemas_json_schema() {
+                let result = generate(vec![(
+                    "getWeather",
+                    tool(
+                        Some("Get weather for a city"),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "city": { "type": "string", "description": "City name" },
+                                "units": { "type": "string", "enum": ["celsius", "fahrenheit"] }
+                            },
+                            "required": ["city"]
+                        }),
+                        Some(json!({
+                            "type": "object",
+                            "properties": {
+                                "temperature": { "type": "number" },
+                                "conditions": { "type": "string" },
+                                "forecast": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "day": { "type": "string" },
+                                            "high": { "type": "number" },
+                                            "low": { "type": "number" }
+                                        }
+                                    }
+                                }
+                            },
+                            "required": ["temperature", "conditions"]
+                        })),
+                    ),
+                )]);
+
+                // Input
+                assert!(result.contains("type GetWeatherInput"));
+                assert!(result.contains("city: string"));
+                assert!(result.contains("units?:"));
+                assert!(result.contains("\"celsius\""));
+                assert!(result.contains("\"fahrenheit\""));
+
+                // Output
+                assert!(result.contains("type GetWeatherOutput"));
+                assert!(!result.contains("GetWeatherOutput = unknown"));
+                assert!(result.contains("temperature"));
+                assert!(result.contains("conditions"));
+                assert!(result.contains("forecast?:"));
+                assert!(result.contains("day?: string"));
+                assert!(result.contains("high?: number"));
+                assert!(result.contains("low?: number"));
+
+                // JSDoc
+                assert!(result.contains("@param input.city - City name"));
+            }
+        }
+
+        mod ref_resolution {
+            use super::*;
+
+            #[test]
+            fn resolves_defs_refs() {
+                let result = generate(vec![(
+                    "create",
+                    tool(
+                        Some("Create"),
+                        json!({
+                            "type": "object",
+                            "properties": { "address": { "$ref": "#/$defs/Address" } },
+                            "$defs": {
+                                "Address": {
+                                    "type": "object",
+                                    "properties": {
+                                        "street": { "type": "string" },
+                                        "city": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+
+                assert!(result.contains("street?: string;"));
+                assert!(result.contains("city?: string;"));
+            }
+
+            #[test]
+            fn resolves_definitions_refs() {
+                let result = generate(vec![(
+                    "create",
+                    tool(
+                        Some("Create"),
+                        json!({
+                            "type": "object",
+                            "properties": { "item": { "$ref": "#/definitions/Item" } },
+                            "definitions": {
+                                "Item": {
+                                    "type": "object",
+                                    "properties": { "name": { "type": "string" } }
+                                }
+                            }
+                        }),
+                        None,
+                    ),
+                )]);
+
+                assert!(result.contains("name?: string;"));
+            }
+
+            #[test]
+            fn returns_unknown_for_unresolvable_ref() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "$ref": "#/definitions/DoesNotExist" } }
+                    }),
+                );
+
+                assert!(result.contains("val?: unknown;"));
+            }
+
+            #[test]
+            fn returns_unknown_for_external_url_ref() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "$ref": "https://example.com/schema.json" } }
+                    }),
+                );
+
+                assert!(result.contains("val?: unknown;"));
+            }
+
+            #[test]
+            fn resolves_nested_ref_chains() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "item": { "$ref": "#/$defs/Wrapper" } },
+                        "$defs": {
+                            "Wrapper": {
+                                "type": "object",
+                                "properties": { "inner": { "$ref": "#/$defs/Inner" } }
+                            },
+                            "Inner": {
+                                "type": "object",
+                                "properties": { "value": { "type": "number" } }
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("value?: number;"));
+            }
+        }
+
+        mod circular_schemas {
+            use super::*;
+
+            #[test]
+            fn handles_self_referencing_ref_without_stack_overflow() {
+                // Should not throw
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "child": { "$ref": "#" } }
+                    }),
+                );
+
+                assert!(result.contains("type TestInput"));
+            }
+
+            #[test]
+            fn handles_deeply_nested_schemas_hitting_depth_limit() {
+                // Build a schema 30 levels deep
+                let mut schema = json!({ "type": "string" });
+                for _ in 0..30 {
+                    schema = json!({ "type": "object", "properties": { "nested": schema } });
+                }
+
+                let result = generate(vec![("deep", tool(Some("Deep"), schema, None))]);
+
+                assert!(result.contains("type DeepInput"));
+                // At some point it should hit the depth limit and emit `unknown`
+                assert!(result.contains("unknown"));
+            }
+        }
+
+        mod edge_cases {
+            use super::*;
+
+            #[test]
+            fn maps_true_schema_to_unknown_and_false_schema_to_never() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "anything": true, "nothing": false }
+                    }),
+                );
+
+                assert!(result.contains("anything?: unknown;"));
+                assert!(result.contains("nothing?: never;"));
+            }
+
+            #[test]
+            fn handles_type_array_like_string_null() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "type": ["string", "null"] } }
+                    }),
+                );
+
+                assert!(result.contains("string | null"));
+            }
+
+            #[test]
+            fn maps_integer_to_number() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "count": { "type": "integer" } }
+                    }),
+                );
+
+                assert!(result.contains("count?: number;"));
+            }
+
+            #[test]
+            fn handles_bare_array_type_without_items() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "list": { "type": "array" } }
+                    }),
+                );
+
+                assert!(result.contains("list?: unknown[];"));
+            }
+
+            #[test]
+            fn handles_empty_enum_as_never() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "enum": [] } }
+                    }),
+                );
+
+                assert!(result.contains("val?: never;"));
+            }
+
+            #[test]
+            fn applies_open_api_nullable_true_to_produce_union_with_null() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "name": { "type": "string", "nullable": true } }
+                    }),
+                );
+
+                assert!(result.contains("string | null"));
+            }
+        }
+
+        mod property_name_safety {
+            use super::*;
+
+            #[test]
+            fn escapes_control_characters_in_property_names() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "has\nnewline": { "type": "string" },
+                            "has\ttab": { "type": "string" }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("\\n"));
+                assert!(result.contains("\\t"));
+                assert!(!result.contains("\n    has\n"));
+            }
+
+            #[test]
+            fn escapes_quotes_in_property_names() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "has\"quote": { "type": "string" } }
+                    }),
+                );
+
+                assert!(result.contains("\\\""));
+            }
+
+            #[test]
+            fn handles_empty_string_property_name() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "": { "type": "string" } }
+                    }),
+                );
+
+                assert!(result.contains("\"\""));
+            }
+        }
+
+        mod enum_const_values {
+            use super::*;
+
+            #[test]
+            fn escapes_special_chars_in_enum_strings() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "val": { "type": "string", "enum": ["say \"hello\"", "back\\slash"] }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("say \\\"hello\\\""));
+                assert!(result.contains("back\\\\slash"));
+            }
+
+            #[test]
+            fn handles_null_in_enum() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "enum": ["a", null, "b"] } }
+                    }),
+                );
+
+                assert!(result.contains("\"a\" | null | \"b\""));
+            }
+
+            #[test]
+            fn escapes_special_chars_in_const() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "const": "line \"one\"" } }
+                    }),
+                );
+
+                assert!(result.contains("line \\\"one\\\""));
+            }
+
+            #[test]
+            fn serializes_object_enum_values_with_json_stringify() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "enum": [{ "key": "value" }, "plain"] } }
+                    }),
+                );
+
+                assert!(result.contains("{\"key\":\"value\"}"));
+                assert!(!result.contains("[object Object]"));
+            }
+
+            #[test]
+            fn serializes_array_enum_values_with_json_stringify() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "enum": [[1, 2, 3], "plain"] } }
+                    }),
+                );
+
+                assert!(result.contains("[1,2,3]"));
+                assert!(!result.contains("[object Object]"));
+            }
+
+            #[test]
+            fn serializes_object_const_values_with_json_stringify() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "val": { "const": { "nested": true } } }
+                    }),
+                );
+
+                assert!(result.contains("{\"nested\":true}"));
+            }
+        }
+
+        mod additional_properties {
+            use super::*;
+
+            #[test]
+            fn emits_index_signature_for_additional_properties_true() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } },
+                        "additionalProperties": true
+                    }),
+                );
+
+                assert!(result.contains("name?: string;"));
+                assert!(result.contains("[key: string]: unknown;"));
+            }
+
+            #[test]
+            fn emits_typed_index_signature_for_typed_additional_properties() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": { "type": "string" }
+                    }),
+                );
+
+                assert!(result.contains("[key: string]: string;"));
+            }
+
+            #[test]
+            fn returns_empty_object_type_when_no_properties_and_additional_properties_is_false() {
+                let result = generate_one(
+                    "test",
+                    json!({ "type": "object", "additionalProperties": false }),
+                );
+
+                assert!(result.contains("type TestInput = {}"));
+                assert!(!result.contains("Record<string, unknown>"));
+            }
+
+            #[test]
+            fn returns_record_string_unknown_when_no_properties_and_no_additional_properties_constraint()
+             {
+                let result = generate_one("test", json!({ "type": "object" }));
+
+                assert!(result.contains("Record<string, unknown>"));
+            }
+        }
+
+        mod tuple_support {
+            use super::*;
+
+            #[test]
+            fn handles_items_as_array_draft_07_tuples() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "pair": {
+                                "type": "array",
+                                "items": [{ "type": "string" }, { "type": "number" }]
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("[string, number]"));
+            }
+
+            #[test]
+            fn handles_prefix_items_json_schema_2020_12() {
+                let result = generate_one(
+                    "test",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "triple": {
+                                "type": "array",
+                                "prefixItems": [
+                                    { "type": "string" },
+                                    { "type": "number" },
+                                    { "type": "boolean" }
+                                ]
+                            }
+                        }
+                    }),
+                );
+
+                assert!(result.contains("[string, number, boolean]"));
+            }
+        }
+
+        mod codemode_declaration {
+            use super::*;
+
+            // Rust port: not ported: the "(Zod)" twins of these tests: Zod has no
+            // Rust counterpart; the JSON Schema twins make the same assertions.
+            // (2 twins: "generates proper codemode declaration (Zod)" and the
+            // Zod run of "tool name sanitization with hyphens".)
+
+            #[test]
+            fn generates_proper_codemode_declaration_json_schema() {
+                let result = generate(vec![
+                    (
+                        "tool1",
+                        tool(
+                            Some("First tool"),
+                            json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+                            None,
+                        ),
+                    ),
+                    (
+                        "tool2",
+                        tool(
+                            Some("Second tool"),
+                            json!({ "type": "object", "properties": { "b": { "type": "number" } } }),
+                            None,
+                        ),
+                    ),
+                ]);
+
+                assert!(result.contains("declare const codemode: {"));
+                assert!(result.contains("tool1: (input: Tool1Input) => Promise<Tool1Output>;"));
+                assert!(result.contains("tool2: (input: Tool2Input) => Promise<Tool2Output>;"));
+            }
+
+            #[test]
+            fn tool_name_sanitization_with_hyphens_json_schema() {
+                let result = generate(vec![(
+                    "get-user",
+                    tool(
+                        Some("Get user"),
+                        json!({ "type": "object", "properties": { "id": { "type": "string" } } }),
+                        None,
+                    ),
+                )]);
+
+                assert!(result.contains("get_user: (input: GetUserInput)"));
+            }
+        }
+    }
+
     // Rust port: extra tests (not in json-schema-types.test.ts)
 
     mod extras {
@@ -1147,6 +2488,196 @@ mod tests {
             assert!(!has_top_level_union("/* a | b"));
             assert!(has_top_level_union("é | b"));
             assert!(!has_top_level_union("Array<a | b>"));
+        }
+    }
+    mod generate_extras {
+        use super::*;
+
+        #[test]
+        fn a_tool_whose_schema_fails_gets_unknown_types_and_neighbours_are_unaffected() {
+            let result = generate(vec![
+                (
+                    "good",
+                    tool(Some("Fine"), json!({ "type": "string" }), None),
+                ),
+                (
+                    "bad-tool",
+                    tool(
+                        Some("Ignored */ description"),
+                        json!({ "anyOf": "x", "properties": { "a": { "description": "kept?" } } }),
+                        Some(json!({ "type": "number" })),
+                    ),
+                ),
+                ("last", tool(None, json!({ "type": "number" }), None)),
+            ]);
+
+            assert_eq!(
+                result,
+                [
+                    "type GoodInput = string",
+                    "type GoodOutput = unknown",
+                    "type BadToolInput = unknown",
+                    "type BadToolOutput = unknown",
+                    "type LastInput = number",
+                    "type LastOutput = unknown",
+                    "",
+                    "declare const codemode: {",
+                    "\t/**",
+                    "\t * Fine",
+                    "\t */",
+                    "\tgood: (input: GoodInput) => Promise<GoodOutput>;",
+                    "",
+                    "\t/**",
+                    "\t * bad-tool",
+                    "\t */",
+                    "\tbad_tool: (input: BadToolInput) => Promise<BadToolOutput>;",
+                    "",
+                    "\t/**",
+                    "\t * last",
+                    "\t */",
+                    "\tlast: (input: LastInput) => Promise<LastOutput>;",
+                    "}"
+                ]
+                .join("\n")
+            );
+        }
+
+        #[test]
+        fn a_failing_output_schema_takes_the_catch_branch_for_the_whole_tool() {
+            let result = generate(vec![(
+                "t",
+                tool(
+                    Some("D"),
+                    json!({ "type": "string" }),
+                    Some(json!({ "enum": 5 })),
+                ),
+            )]);
+            assert!(result.contains("type TInput = unknown\ntype TOutput = unknown"));
+            assert!(result.contains("\t * t\n"));
+        }
+
+        #[test]
+        fn descriptions_with_comment_terminators_and_newlines() {
+            let result = generate(vec![(
+                "t",
+                tool(
+                    Some("  A */ b\r\nc\nd\re  "),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "p": { "type": "string", "description": "x */\ny\r\nz" }
+                        }
+                    }),
+                    None,
+                ),
+            )]);
+            assert!(result.contains("\t * A *\\/ b c d\re\n"));
+            assert!(result.contains("\t * @param input.p - x *\\/ y z\n"));
+            assert!(result.contains("    /** x *\\/ y z */\n"));
+        }
+
+        #[test]
+        fn a_blank_description_falls_back_to_the_tool_name() {
+            let result = generate(vec![(
+                "my*/tool",
+                tool(Some(" \u{feff}\n "), json!({ "type": "string" }), None),
+            )]);
+            assert!(result.contains("\t * my*\\/tool\n"));
+            assert!(result.contains("\tmytool: (input: MytoolInput)"));
+        }
+
+        #[test]
+        fn tool_names_are_sanitised_and_pascal_cased() {
+            let result = generate(vec![
+                (
+                    "get_user-info.v2",
+                    tool(None, json!({ "type": "string" }), None),
+                ),
+                ("class", tool(None, json!({ "type": "string" }), None)),
+                ("3d", tool(None, json!({ "type": "string" }), None)),
+            ]);
+            assert!(result.contains("type GetUserInfoV2Input = string"));
+            assert!(result.contains(
+                "\tget_user_info_v2: (input: GetUserInfoV2Input) => Promise<GetUserInfoV2Output>;"
+            ));
+            assert!(result.contains("type Class_Input = string"));
+            assert!(result.contains("\tclass_: (input: Class_Input)"));
+            assert!(result.contains("type _3dInput = string"));
+        }
+
+        #[test]
+        fn falsy_output_schemas_count_as_absent() {
+            for output in [json!(false), json!(null), json!(0), json!("")] {
+                let result = generate(vec![(
+                    "t",
+                    tool(None, json!({ "type": "string" }), Some(output)),
+                )]);
+                assert!(result.contains("type TOutput = unknown"), "{result}");
+            }
+            // `true` is truthy and converts to `unknown`; an empty object too.
+            let result = generate(vec![(
+                "t",
+                tool(
+                    None,
+                    json!({ "type": "string" }),
+                    Some(json!({ "type": "number" })),
+                ),
+            )]);
+            assert!(result.contains("type TOutput = number"));
+        }
+
+        #[test]
+        fn non_string_descriptions_are_formatted_like_a_template_literal() {
+            let result = generate(vec![(
+                "t",
+                tool(
+                    None,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "a": { "description": 1.5 },
+                            "b": { "description": { "x": 1 } },
+                            "c": { "description": [1, null, ["x", true]] },
+                            "d": { "description": true },
+                            "e": { "description": 0 },
+                            "f": { "description": "" },
+                            "g": "plain",
+                            "h": null
+                        }
+                    }),
+                    None,
+                ),
+            )]);
+            // The converter itself fails on the numeric `description` of `a`
+            // (`desc.replace`), so the tool takes the catch branch.
+            assert!(result.contains("type TInput = unknown"));
+
+            // The extraction on its own never fails.
+            let schema = json!({
+                "properties": {
+                    "a": { "description": 1.5 },
+                    "b": { "description": { "x": 1 } },
+                    "c": { "description": [1, null, ["x", true]] },
+                    "d": { "description": true },
+                    "e": { "description": 0 },
+                    "f": { "description": "" },
+                    "g": "plain",
+                    "h": null,
+                    "__proto__": { "description": "skipped" }
+                }
+            });
+            assert_eq!(
+                extract_json_schema_descriptions(&schema),
+                vec![
+                    ("a".to_string(), "1.5".to_string()),
+                    ("b".to_string(), "[object Object]".to_string()),
+                    ("c".to_string(), "1,,x,true".to_string()),
+                    ("d".to_string(), "true".to_string()),
+                ]
+            );
+            assert!(extract_json_schema_descriptions(&json!(null)).is_empty());
+            assert!(extract_json_schema_descriptions(&json!({ "properties": "ab" })).is_empty());
+            assert!(extract_json_schema_descriptions(&json!({ "properties": 5 })).is_empty());
         }
     }
 }
