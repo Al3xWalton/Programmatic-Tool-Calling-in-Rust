@@ -4,6 +4,7 @@
 //! Modules are added as they are ported.
 
 pub mod codec;
+pub mod executor_types;
 pub mod js;
 pub mod json_schema_types;
 pub mod normalize;
