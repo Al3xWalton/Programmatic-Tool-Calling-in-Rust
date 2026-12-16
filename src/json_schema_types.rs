@@ -45,7 +45,7 @@ pub struct ConversionContext<'a> {
 
 /// JavaScript truthiness of a JSON value: `false`, `null`, `0`, `-0` and `""`
 /// are falsy; arrays and objects are truthy even when empty.
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -525,7 +525,7 @@ pub fn json_schema_to_type(schema: &Value, type_name: &str) -> Result<String, St
 }
 
 /// `String(value)` as a template literal formats it.
-fn js_to_string(value: &Value) -> String {
+pub(crate) fn js_to_string(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),

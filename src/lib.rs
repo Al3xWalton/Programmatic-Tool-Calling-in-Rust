@@ -22,8 +22,8 @@ pub mod utils;
 
 pub use connectors::{
     CodemodeConnector, ConnectorDescription, ConnectorTool, ConnectorTools, DescribeOutput,
-    ExecutionEndStatus, PassEndStatus, SearchOutput, SearchResult, ToolAnnotations,
-    ToolExecuteContext,
+    ExecutionEndStatus, McpConnectionLike, McpConnector, McpConnectorHost, McpTool, PassEndStatus,
+    SearchOutput, SearchResult, ToolAnnotations, ToolExecuteContext,
 };
 pub use executor::{QuickJsExecutor, QuickJsExecutorOptions, ToolDispatcher, ToolProvider};
 pub use executor_types::{
