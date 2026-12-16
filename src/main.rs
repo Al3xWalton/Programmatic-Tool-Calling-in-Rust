@@ -7,6 +7,7 @@
 mod build;
 mod config;
 mod durable;
+mod install;
 mod upstream;
 
 use std::path::PathBuf;
@@ -51,6 +52,25 @@ enum Command {
         #[arg(long, value_name = "PATH", requires = "durable")]
         db_dir: Option<PathBuf>,
     },
+    /// Work with ptc's MCP registration.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// Print how to register `ptc serve` with an agent client. It only
+    /// prints: nothing is written and no client is run.
+    Install {
+        /// The client to print the registration for.
+        #[arg(long, value_enum)]
+        client: install::Client,
+        /// Register `ptc serve --durable`.
+        #[arg(long)]
+        durable: bool,
+    },
 }
 
 #[tokio::main]
@@ -63,6 +83,9 @@ async fn main() -> ExitCode {
             durable,
             db_dir,
         } => serve(config, timeout, durable, db_dir).await,
+        Command::Mcp {
+            command: McpCommand::Install { client, durable },
+        } => install::run(client, durable),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

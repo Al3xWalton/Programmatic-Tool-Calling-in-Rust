@@ -684,3 +684,89 @@ fn version_prints_the_version_and_the_build_commit() {
         "bad date in {stamp:?}"
     );
 }
+
+/// Runs `ptc mcp install` with `args`; returns (exit code, stdout, stderr).
+fn mcp_install(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["mcp", "install"])
+        .args(args)
+        .env_remove("PTC_CONFIG")
+        .output()
+        .expect("run ptc mcp install");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The path `ptc mcp install` reports: the test binary, canonicalised.
+fn ptc_path() -> String {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_ptc"));
+    exe.canonicalize()
+        .unwrap_or_else(|_| exe.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn mcp_install_claude_prints_the_add_line() {
+    let p = ptc_path();
+    let (code, out, err) = mcp_install(&["--client", "claude"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!("claude mcp add --scope user ptc -- '{p}' serve\n")
+    );
+    assert!(err.contains("~/.ptc/config.toml"), "{err}");
+    assert!(!err.contains("durable runtime"), "{err}");
+    let (_, out, err) = mcp_install(&["--client", "claude", "--durable"]);
+    assert_eq!(
+        out,
+        format!("claude mcp add --scope user ptc -- '{p}' serve --durable\n")
+    );
+    assert!(err.contains("The durable runtime keeps its database in ~/.ptc/runtime."));
+}
+
+#[test]
+fn mcp_install_codex_prints_the_toml_snippet() {
+    let p = ptc_path();
+    let (code, out, _) = mcp_install(&["--client", "codex"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!(
+            "Add to ~/.codex/config.toml:\n\n[mcp_servers.ptc]\ncommand = \"{p}\"\nargs = [\"serve\"]\ntool_timeout_sec = 600\n"
+        )
+    );
+    let (_, out, _) = mcp_install(&["--client", "codex", "--durable"]);
+    assert!(out.contains("args = [\"serve\", \"--durable\"]"), "{out}");
+}
+
+#[test]
+fn mcp_install_cursor_prints_one_line_of_json() {
+    let p = ptc_path();
+    let (code, out, _) = mcp_install(&["--client", "cursor"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        out,
+        format!(
+            "Add to ~/.cursor/mcp.json:\n\n{{\"mcpServers\":{{\"ptc\":{{\"command\":\"{p}\",\"args\":[\"serve\"]}}}}}}\n"
+        )
+    );
+    let (_, out, _) = mcp_install(&["--client", "cursor", "--durable"]);
+    assert!(out.contains(r#""args":["serve","--durable"]"#), "{out}");
+}
+
+#[test]
+fn mcp_install_rejects_an_unknown_or_missing_client() {
+    let (code, out, err) = mcp_install(&["--client", "vim"]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty());
+    assert!(
+        err.contains("claude") && err.contains("codex") && err.contains("cursor"),
+        "{err}"
+    );
+    let (code, _, _) = mcp_install(&[]);
+    assert_eq!(code, Some(2));
+}
