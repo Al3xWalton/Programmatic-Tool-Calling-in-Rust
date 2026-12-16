@@ -1,0 +1,284 @@
+//! ptc's configuration: the MCP servers `ptc serve` connects to.
+//!
+//! The file is TOML, `~/.ptc/config.toml` by default, with one
+//! `[servers.<name>]` table per server (the format of ptc's proof of
+//! concept, so an existing file keeps working). Keys ptc doesn't know, such
+//! as the proof of concept's `scripts_dir` and `[cli]`, are ignored. ptc
+//! only reads this file; it never writes it.
+//!
+//! The file can hold secrets (`env`, `headers`), so no message built here
+//! quotes a value from it: errors name the server and the file, and a file
+//! that doesn't parse is reported by line number only.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+use serde::Deserialize;
+
+/// The environment variable that names the config file.
+pub const CONFIG_ENV: &str = "PTC_CONFIG";
+
+#[derive(Debug, Default, Deserialize)]
+struct Config {
+    #[serde(default)]
+    servers: BTreeMap<String, ServerConfig>,
+}
+
+/// One MCP server: a command to start (stdio) or a URL (streamable HTTP).
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct ServerConfig {
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// The servers to connect to, plus a message for each entry that was skipped.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub servers: BTreeMap<String, ServerConfig>,
+    pub problems: Vec<String>,
+}
+
+/// Where the config lives: `--config`, else `PTC_CONFIG`, else
+/// `~/.ptc/config.toml`. Takes its inputs as arguments so tests don't need
+/// to touch the process environment. `None` only when there is no home
+/// directory and nothing else was given.
+pub fn resolve_path(
+    flag: Option<PathBuf>,
+    env: Option<OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    flag.or_else(|| env.filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| home.map(|h| h.join(".ptc").join("config.toml")))
+}
+
+/// [`resolve_path`] with the real environment and home directory.
+pub fn default_path(flag: Option<PathBuf>) -> Option<PathBuf> {
+    resolve_path(flag, std::env::var_os(CONFIG_ENV), dirs::home_dir())
+}
+
+/// Reads and validates the config at `path`. A missing file means no
+/// servers. Bad entries land in `problems` and are left out of `servers`.
+pub fn load(path: &Path) -> Result<Loaded> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    parse(&text, path)
+}
+
+fn parse(text: &str, path: &Path) -> Result<Loaded> {
+    let line_of = |span: Option<std::ops::Range<usize>>| {
+        span.map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1)
+    };
+    // Syntax first: its messages describe the syntax, not the values.
+    let _: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        anyhow!(
+            "{} is not valid TOML: {} (line {})",
+            path.display(),
+            e.message(),
+            line_of(e.span()).unwrap_or(0)
+        )
+    })?;
+    // Shape second: serde's messages can quote a value, so only the line is shown.
+    let config: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
+        anyhow!(
+            "{} has a wrong type in [servers] (line {}); check that args is a list and env, headers and cwd are the right kind",
+            path.display(),
+            line_of(e.span()).unwrap_or(0)
+        )
+    })?;
+
+    let mut loaded = Loaded::default();
+    for (name, server) in config.servers {
+        if server.disabled {
+            continue;
+        }
+        match validate(&name, &server) {
+            Ok(()) => {
+                loaded.servers.insert(name, server);
+            }
+            Err(problem) => loaded
+                .problems
+                .push(format!("{problem} (in {})", path.display())),
+        }
+    }
+    Ok(loaded)
+}
+
+fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
+    if !is_js_identifier(name) {
+        return Err(format!(
+            "server \"{name}\" skipped: its name must be a JavaScript identifier (letters, digits, _ and $, not starting with a digit)"
+        ));
+    }
+    match (&server.command, &server.url) {
+        (Some(_), None) | (None, Some(_)) => Ok(()),
+        (None, None) => Err(format!(
+            "server \"{name}\" skipped: set exactly one of `command` and `url`, or `disabled = true`"
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "server \"{name}\" skipped: it has both `command` and `url`; keep one"
+        )),
+    }
+}
+
+/// `^[a-zA-Z_$][a-zA-Z0-9_$]*$`
+fn is_js_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$');
+    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_text(text: &str) -> Result<Loaded> {
+        parse(text, Path::new("test.toml"))
+    }
+
+    #[test]
+    fn parses_the_proof_of_concept_format_and_ignores_unknown_keys() {
+        let loaded = load_text(
+            r#"
+scripts_dir = "/somewhere"
+
+[cli]
+timeout_ms = 5000
+
+[servers.github]
+url = "https://example.com/mcp"
+headers = { Authorization = "Bearer x" }
+future_key = 1
+
+[servers.fs]
+command = "npx"
+args = ["-y", "server"]
+env = { A = "b" }
+cwd = "/tmp"
+
+[servers.off]
+disabled = true
+"#,
+        )
+        .unwrap();
+        assert!(loaded.problems.is_empty());
+        let names: Vec<_> = loaded.servers.keys().cloned().collect();
+        assert_eq!(names, ["fs", "github"]);
+        let fs = &loaded.servers["fs"];
+        assert_eq!(fs.command.as_deref(), Some("npx"));
+        assert_eq!(fs.args, ["-y", "server"]);
+        assert_eq!(fs.env["A"], "b");
+        assert_eq!(fs.cwd.as_deref(), Some(Path::new("/tmp")));
+        assert_eq!(
+            loaded.servers["github"].headers["Authorization"],
+            "Bearer x"
+        );
+    }
+
+    #[test]
+    fn path_precedence_is_flag_then_env_then_home() {
+        let flag = Some(PathBuf::from("/flag.toml"));
+        let env = Some(OsString::from("/env.toml"));
+        let home = Some(PathBuf::from("/home/u"));
+        assert_eq!(
+            resolve_path(flag.clone(), env.clone(), home.clone()),
+            Some(PathBuf::from("/flag.toml"))
+        );
+        assert_eq!(
+            resolve_path(None, env, home.clone()),
+            Some(PathBuf::from("/env.toml"))
+        );
+        assert_eq!(
+            resolve_path(None, Some(OsString::new()), home),
+            Some(PathBuf::from("/home/u/.ptc/config.toml"))
+        );
+        assert_eq!(resolve_path(None, None, None), None);
+    }
+
+    #[test]
+    fn a_missing_file_means_no_servers() {
+        let dir = tempfile_dir("missing");
+        let loaded = load(&dir.join("nope.toml")).unwrap();
+        assert!(loaded.servers.is_empty() && loaded.problems.is_empty());
+    }
+
+    #[test]
+    fn loads_a_file_from_disk() {
+        let dir = tempfile_dir("disk");
+        let path = dir.join("c.toml");
+        std::fs::write(&path, "[servers.a]\ncommand = \"x\"\n").unwrap();
+        assert_eq!(load(&path).unwrap().servers.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_name_is_reported_and_skipped() {
+        let loaded = load_text("[servers.\"my-server\"]\ncommand = \"x\"\n[servers.\"1a\"]\ncommand = \"x\"\n[servers.ok_1]\ncommand = \"x\"\n").unwrap();
+        assert_eq!(loaded.servers.keys().collect::<Vec<_>>(), ["ok_1"]);
+        assert_eq!(loaded.problems.len(), 2);
+        assert!(loaded.problems[0].contains("1a") && loaded.problems[0].contains("test.toml"));
+    }
+
+    #[test]
+    fn neither_or_both_of_command_and_url_is_reported() {
+        let loaded = load_text(
+            "[servers.none]\nargs = []\n[servers.both]\ncommand = \"x\"\nurl = \"http://h\"\n",
+        )
+        .unwrap();
+        assert!(loaded.servers.is_empty());
+        assert_eq!(loaded.problems.len(), 2);
+    }
+
+    #[test]
+    fn problems_never_quote_env_or_headers() {
+        let loaded = load_text(
+            "[servers.both]\ncommand = \"x\"\nurl = \"http://h\"\nenv = { K = \"s3cret-env\" }\nheaders = { A = \"s3cret-header\" }\n",
+        )
+        .unwrap();
+        let all = loaded.problems.join("\n");
+        assert!(!all.contains("s3cret"));
+    }
+
+    #[test]
+    fn a_disabled_server_is_not_validated() {
+        let loaded = load_text("[servers.\"bad-name\"]\ndisabled = true\n").unwrap();
+        assert!(loaded.servers.is_empty() && loaded.problems.is_empty());
+    }
+
+    #[test]
+    fn broken_toml_is_an_error_without_values() {
+        let e = load_text("[servers.a]\ncommand = \"s3cret\n").unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("test.toml") && msg.contains("line"));
+        assert!(!msg.contains("s3cret"));
+    }
+
+    #[test]
+    fn a_wrong_type_is_an_error_without_values() {
+        let e = load_text("[servers.a]\ncommand = \"x\"\nargs = \"s3cret\"\n").unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("line 3"));
+        assert!(!msg.contains("s3cret"));
+    }
+
+    fn tempfile_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ptc-config-test-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}
