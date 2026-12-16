@@ -866,3 +866,21 @@ fn a_failed_server_says_why_in_the_left_out_line() {
     );
     assert!(!stderr.contains("server \"demo\" left out"), "{stderr}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reject_without_seq_rejects_the_only_pending_action() {
+    let s = start_durable("a-reject-noseq", &gated_config()).await;
+    let id = pause(&s, GREET).await;
+
+    let (is_error, text) = call(&s, "reject", json!({ "executionId": id })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(json_of(&text), json!({"rejected": true}));
+
+    let (_, text) = call(&s, "pending", json!({ "executionId": id })).await;
+    assert_eq!(json_of(&text), json!([]));
+
+    // Nothing is pending now, so a second reject without seq says so.
+    let (is_error, text) = call(&s, "reject", json!({ "executionId": id })).await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("Nothing is pending"), "{text}");
+}

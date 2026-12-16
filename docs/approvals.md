@@ -245,7 +245,7 @@ Every lifecycle call targets an explicit `execution_id`. There is no implicit "c
 
 - **`pending`** takes an optional `executionId` and lists the actions waiting for the user. It is read-only. It lists every paused run in the database, not only this session's.
 - **`approve`** takes `executionId`, `seq`, `connector`, `method` and `args`, exactly as `pending` or the paused reply shows them. Leave `args` out if the action has none. It is marked destructive.
-- **`reject`** takes `executionId` and `seq`, and returns `{"rejected": true}`. If the action was no longer pending, it returns `{"rejected": false, ...}` with a reason that says the action may have run.
+- **`reject`** takes `executionId`, and `seq` when the run has more than one pending action. Without `seq` it rejects the run's only pending action; if nothing is pending it says so, and if several are it lists them and asks for `seq`. It returns `{"rejected": true}`. If the action was no longer pending, it returns `{"rejected": false, ...}` with a reason that says the action may have run.
 
 Where `approve` differs from the library's `approve()`: **it repeats the pending action, and the action must match exactly.** The host's permission prompt shows the tool's arguments, so the user sees what they approve, not just an id. ptc refuses the call, and approves nothing, unless the run has a pending action with that same `executionId`, `seq`, `connector`, `method` and `args`. Args compare as JSON values, so key order doesn't matter. Absent args match only absent args. The refusal says `The action does not match what is pending, so nothing was approved`, and shows what is pending. ptc runs one `approve` at a time, so two identical calls can't approve the next gated action unseen.
 
