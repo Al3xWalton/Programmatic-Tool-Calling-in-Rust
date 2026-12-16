@@ -337,7 +337,7 @@ fn check_is_ptc(dir: &Path, when: &str) -> Result<()> {
         .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned));
     if name.as_deref() != Some("ptc") {
         bail!(
-            "{} is not the ptc source{when}: its Cargo.toml doesn't name the `ptc` package, so nothing was built; point PTC_SOURCE_DIR at your ptc clone",
+            "{} is not the ptc source{when}: its Cargo.toml doesn't name the `ptc` package, so nothing was built; run `make install` in a clone of the ptc repository to reinstall",
             dir.display()
         );
     }
