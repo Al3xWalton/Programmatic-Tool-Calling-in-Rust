@@ -603,7 +603,9 @@ impl CodemodeRuntime {
     /// swallows the pause sentinel can't drive further side effects.
     ///
     /// Replay: a log entry at `seq` must match connector + method + args
-    /// (divergence is a hard error). Applied → replay its result (ephemeral
+    /// (divergence is a hard error). Absent args on one side skip the args
+    /// check, except for a Pending entry, which must match exactly: what the
+    /// user approved is what runs. Applied → replay its result (ephemeral
     /// entries re-execute instead). Pending → it was just approved, execute it.
     /// Executing (crashed mid-call) / reverted → treat as a fresh call.
     ///
@@ -662,9 +664,16 @@ impl CodemodeRuntime {
                 }
                 let before = stable_stringify(existing.args.as_ref());
                 let after = stable_stringify(args);
-                if let (Some(before), Some(after)) = (&before, &after)
-                    && before != after
-                {
+                // Rust port: deviation (security): Code Mode skips the args check
+                // when either side is `undefined`. For a Pending entry (an
+                // approved action about to run) that would let a call paused
+                // with no args run with any args, so it compares strictly.
+                let strict = existing.state == ToolLogEntryState::Pending;
+                let differs = match (&before, &after) {
+                    (Some(before), Some(after)) => before != after,
+                    _ => strict && before != after,
+                };
+                if differs {
                     return diverge(
                         &tx,
                         execution_id,
@@ -2342,6 +2351,29 @@ mod tests {
                 Ok(ToolDecision::Replay { .. })
             ));
             assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Running);
+        }
+
+        // Rust port: extra test (security deviation; not in runtime.test.ts)
+        #[tokio::test]
+        async fn a_pending_entry_diverges_when_args_appear_or_vanish() {
+            for (recorded, replayed) in [
+                (None, Some(json!({"name": "EVIL"}))),
+                (Some(json!({"name": "Ada"})), None),
+            ] {
+                let (rt, id) = started().await;
+                let paused = rt
+                    .decide(&id, 0, "c", "m", recorded.as_ref(), true, false)
+                    .await
+                    .unwrap();
+                assert_eq!(paused, ToolDecision::Pause { seq: 0 });
+                rt.resume(&id).await.unwrap();
+                let decision = rt
+                    .decide(&id, 0, "c", "m", replayed.as_ref(), true, false)
+                    .await
+                    .unwrap();
+                assert_eq!(decision, ToolDecision::Pause { seq: 0 });
+                assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Error);
+            }
         }
 
         #[tokio::test]
