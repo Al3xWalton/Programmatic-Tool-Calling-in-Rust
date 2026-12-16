@@ -30,7 +30,7 @@ rquickjs = { version = "0.15.0", features = ["futures", "macro", "loader"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util"] }
 toml = "1.2.3"
 
 # Dependencies land in their own build(deps) commit, before the code that
