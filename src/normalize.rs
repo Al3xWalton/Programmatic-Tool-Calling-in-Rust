@@ -17,31 +17,7 @@ use oxc_ast::ast::{ExportDefaultDeclarationKind, Expression, Statement};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 
-/// JavaScript's whitespace set: what `String.prototype.trim` removes and what
-/// regex `\s` matches.
-// Rust port: this is not `char::is_whitespace`, which also takes U+0085 and
-// leaves out U+FEFF.
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\u{9}'..='\u{d}'
-            | ' '
-            | '\u{a0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200a}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202f}'
-            | '\u{205f}'
-            | '\u{3000}'
-            | '\u{feff}'
-    )
-}
-
-/// `String.prototype.trim`.
-fn js_trim(s: &str) -> &str {
-    s.trim_matches(is_js_whitespace)
-}
+use crate::js::{is_js_whitespace, js_trim};
 
 /// The language tags the fence regex accepts, in its order. The empty tag
 /// (the `?` of the optional group) is tried last.

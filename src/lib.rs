@@ -4,6 +4,7 @@
 //! Modules are added as they are ported.
 
 pub mod codec;
+pub mod js;
 pub mod normalize;
 pub mod utils;
 

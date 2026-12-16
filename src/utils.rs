@@ -3,6 +3,8 @@
 //! Helpers for turning tool names into JavaScript identifiers and for
 //! escaping strings in generated TypeScript.
 
+use crate::js::is_js_whitespace;
+
 // Rust port: the JavaScript `Set` is a slice, searched with `contains`.
 const JS_RESERVED: &[&str] = &[
     "abstract",
@@ -71,22 +73,6 @@ const JS_RESERVED: &[&str] = &[
     "with",
     "yield",
 ];
-
-/// JavaScript's regex `\s`: WhiteSpace plus LineTerminator. This is not
-/// Rust's `char::is_whitespace` (which includes U+0085 and omits U+FEFF).
-fn is_js_whitespace(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{000b}' | '\u{000c}' | '\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202f}'
-                | '\u{205f}'
-                | '\u{3000}'
-                | '\u{feff}'
-    )
-}
 
 /// Sanitize a tool name into a valid JavaScript identifier.
 /// Replaces hyphens, dots, and spaces with `_`, strips other invalid chars,
