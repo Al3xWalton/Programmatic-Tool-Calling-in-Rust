@@ -305,11 +305,22 @@ fn percent_decode(text: &str) -> String {
 /// One `url` server's state, from what is stored: no network.
 struct Row {
     server: String,
-    url: String,
+    /// The URL's origin only: a path or query can hold an API key.
+    origin: String,
     state: &'static str,
     expires_at: Option<u64>,
     renews: Option<bool>,
     problem: Option<String>,
+}
+
+/// Scheme, host and port of `url`, or `(not shown)` when it doesn't parse.
+/// Some servers keep an API key in the path or query, and status output can
+/// end up in an agent's transcript.
+fn origin(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(parsed) if parsed.origin().is_tuple() => parsed.origin().ascii_serialization(),
+        _ => "(not shown)".to_string(),
+    }
 }
 
 fn now() -> u64 {
@@ -326,7 +337,7 @@ fn rows(path: &Path) -> Result<Vec<Row>> {
         let store = Store::new(auth_dir(path), name, url);
         let mut row = Row {
             server: name.clone(),
-            url: url.clone(),
+            origin: origin(url),
             state: "needs_sign_in",
             expires_at: None,
             renews: None,
@@ -364,7 +375,7 @@ pub fn status(config_flag: Option<PathBuf>, json: bool) -> Result<()> {
         let list: Vec<Value> = rows
             .iter()
             .map(|r| {
-                let mut o = json!({ "server": r.server, "url": r.url, "state": r.state });
+                let mut o = json!({ "server": r.server, "origin": r.origin, "state": r.state });
                 if let Some(at) = r.expires_at {
                     o["expires_at"] = json!(iso(at));
                 }
@@ -395,7 +406,7 @@ pub fn status(config_flag: Option<PathBuf>, json: bool) -> Result<()> {
             _ => format!("needs a sign-in: run `ptc auth login {}`", r.server),
         };
         println!("  State    {state}");
-        println!("  URL      {}", r.url);
+        println!("  Origin   {}", r.origin);
         if let Some(problem) = &r.problem {
             println!("  Problem  {problem}");
         }
@@ -559,6 +570,21 @@ mod tests {
         assert_eq!(relative(100, 40), "in 60 s");
         assert_eq!(relative(40, 100), "60 s ago");
         assert_eq!(relative(10_000, 0), "in 3 h");
+    }
+
+    #[test]
+    fn status_shows_the_origin_and_never_a_path_or_query() {
+        assert_eq!(
+            origin("https://mcp.example.com:8443/SECRETKEY/v2/mcp?key=SECRETQ#frag"),
+            "https://mcp.example.com:8443"
+        );
+        assert_eq!(origin("http://127.0.0.1:5/mcp"), "http://127.0.0.1:5");
+        assert_eq!(
+            origin("https://user:SECRETPW@example.com/x"),
+            "https://example.com"
+        );
+        assert_eq!(origin("not a url SECRETKEY"), "(not shown)");
+        assert_eq!(origin("file:///SECRETKEY"), "(not shown)");
     }
 
     #[test]

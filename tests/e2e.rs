@@ -1023,6 +1023,14 @@ async fn auth_login_status_and_logout_round_trip() {
     let (ok, text, _) = ptc_auth(&config, &["status"]);
     assert!(ok);
     assert!(text.contains("State    signed in"), "{text}");
+    assert!(
+        text.contains(&format!("Origin   {}\n", fake.base)),
+        "{text}"
+    );
+    assert!(
+        !text.contains("/mcp"),
+        "status must not show the path: {text}"
+    );
     assert!(text.contains("Renews   yes, on its own"), "{text}");
     assert!(text.contains("Expires  "), "{text}");
     assert!(text.contains("uses headers from the config"), "{text}");
@@ -1041,6 +1049,8 @@ async fn auth_login_status_and_logout_round_trip() {
         .and_then(|rows| rows.iter().find(|r| r["server"] == "fake"))
         .expect("a row for fake");
     assert_eq!(fake_row["state"], "signed_in");
+    assert_eq!(fake_row["origin"], fake.base.as_str());
+    assert!(fake_row.get("url").is_none());
     assert_eq!(fake_row["renews"], true);
     assert!(
         fake_row["expires_at"]
