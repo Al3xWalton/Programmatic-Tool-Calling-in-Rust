@@ -260,6 +260,142 @@ pub fn replace_first(haystack: &str, pattern: &str, replacement: &str) -> String
     out
 }
 
+/// One collation element: a primary weight, then secondary (accent) and
+/// tertiary (case) weights, compared in that order of levels.
+#[derive(Clone, Copy)]
+struct CollationElement {
+    primary: u32,
+    secondary: u8,
+    tertiary: u8,
+}
+
+// Punctuation in ICU's root order for printable ASCII, after the whitespace
+// controls (tab to carriage return) and the space.
+const LOCALE_PUNCTUATION: &str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
+
+// Primary weight bands: whitespace and ASCII punctuation, then other
+// non-ASCII symbols, then digits, then letters (10 apart, so a letter like
+// `ð` can sit between `d` and `e`), then other scripts.
+const SYMBOL_BAND: u32 = 1_000;
+const DIGIT_BAND: u32 = 2_000_000;
+const LETTER_BAND: u32 = 3_000_000;
+const OTHER_BAND: u32 = 4_000_000;
+
+fn letter_primary(letter: char) -> u32 {
+    LETTER_BAND + (letter as u32 - 'a' as u32) * 10
+}
+
+// The collation elements of one character; nothing for a control character
+// ICU ignores.
+fn push_collation_elements(c: char, out: &mut Vec<CollationElement>) {
+    let element = |primary, secondary, tertiary| CollationElement {
+        primary,
+        secondary,
+        tertiary,
+    };
+    match c {
+        '\t'..='\r' => out.push(element(c as u32 - 8, 0, 0)),
+        ' ' => out.push(element(6, 0, 0)),
+        '0'..='9' => out.push(element(DIGIT_BAND + (c as u32 - '0' as u32), 0, 0)),
+        'a'..='z' => out.push(element(letter_primary(c), 0, 0)),
+        'A'..='Z' => out.push(element(letter_primary(c.to_ascii_lowercase()), 0, 1)),
+        c if c.is_ascii() => {
+            if let Some(index) = LOCALE_PUNCTUATION.find(c) {
+                out.push(element(7 + index as u32, 0, 0));
+            }
+            // Other ASCII controls are completely ignorable.
+        }
+        // Latin-1 letters. Upper case is the lower-case letter 0x20 below.
+        '\u{c0}'..='\u{de}' if c != '\u{d7}' => {
+            let mut lower = Vec::new();
+            let Some(l) = char::from_u32(c as u32 + 0x20) else {
+                return;
+            };
+            push_collation_elements(l, &mut lower);
+            for mut e in lower {
+                e.tertiary += 1;
+                out.push(e);
+            }
+        }
+        '\u{df}' => {
+            // ß sorts as "ss", after it.
+            out.push(element(letter_primary('s'), 0, 2));
+            out.push(element(letter_primary('s'), 0, 2));
+        }
+        '\u{e6}' => {
+            // æ sorts as "ae", after it and after any accented form of it.
+            out.push(element(letter_primary('a'), 9, 0));
+            out.push(element(letter_primary('e'), 9, 0));
+        }
+        // ð is a variant of d: same primary, a larger secondary weight.
+        '\u{f0}' => out.push(element(letter_primary('d'), 8, 0)),
+        '\u{fe}' => out.push(element(letter_primary('z') + 5, 0, 0)),
+        '\u{e0}'..='\u{ff}' if c != '\u{f7}' => {
+            let (base, accent) = match c {
+                '\u{e1}' => ('a', 1),
+                '\u{e0}' => ('a', 2),
+                '\u{e2}' => ('a', 3),
+                '\u{e5}' => ('a', 4),
+                '\u{e4}' => ('a', 5),
+                '\u{e3}' => ('a', 6),
+                '\u{e7}' => ('c', 7),
+                '\u{e9}' => ('e', 1),
+                '\u{e8}' => ('e', 2),
+                '\u{ea}' => ('e', 3),
+                '\u{eb}' => ('e', 5),
+                '\u{ed}' => ('i', 1),
+                '\u{ec}' => ('i', 2),
+                '\u{ee}' => ('i', 3),
+                '\u{ef}' => ('i', 5),
+                '\u{f1}' => ('n', 6),
+                '\u{f3}' => ('o', 1),
+                '\u{f2}' => ('o', 2),
+                '\u{f4}' => ('o', 3),
+                '\u{f6}' => ('o', 5),
+                '\u{f5}' => ('o', 6),
+                '\u{f8}' => ('o', 7),
+                '\u{fa}' => ('u', 1),
+                '\u{f9}' => ('u', 2),
+                '\u{fb}' => ('u', 3),
+                '\u{fc}' => ('u', 5),
+                '\u{fd}' => ('y', 1),
+                _ => ('y', 5),
+            };
+            out.push(element(letter_primary(base), accent, 0));
+        }
+        c if c.is_alphabetic() => out.push(element(OTHER_BAND + c as u32, 0, 0)),
+        c if (c as u32) < 0xa0 => {} // C1 controls: ignorable
+        c => out.push(element(SYMBOL_BAND + c as u32, 0, 0)),
+    }
+}
+
+/// `a.localeCompare(b)` with no locale or options, as an `Ordering`.
+// Rust port: `localeCompare` is ICU collation in the host's locale (checked
+// against Node 26 with ICU 79.1; `en-US` and the default agree). This is a
+// small stand-in for it: exact for printable ASCII, and for the Latin-1
+// letters (accents, `æ ß ð þ ø`) it has been checked on; approximate beyond
+// that (other scripts and symbols sort by code point, after the letters and
+// before the digits respectively, and combining marks are not handled).
+// Comparison runs level by level: primary (punctuation, then digits, then
+// letters, case-folded), then secondary (accents), then tertiary (lower case
+// before upper case). At each level it goes left to right and a shorter
+// prefix sorts first. ASCII controls other than tab to carriage return are
+// ignorable, as in ICU.
+pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let elements = |s: &str| {
+        let mut out = Vec::new();
+        for c in s.chars() {
+            push_collation_elements(c, &mut out);
+        }
+        out
+    };
+    let (a, b) = (elements(a), elements(b));
+    let level = |key: fn(&CollationElement) -> u32| a.iter().map(key).cmp(b.iter().map(key));
+    level(|e| e.primary)
+        .then_with(|| level(|e| e.secondary as u32))
+        .then_with(|| level(|e| e.tertiary as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,6 +615,95 @@ mod tests {
         #[test]
         fn no_match_returns_the_haystack() {
             assert_eq!(replace_first("ab", "{{t}}", "z"), "ab");
+        }
+    }
+
+    mod locale_compare {
+        use super::*;
+        use std::cmp::Ordering;
+
+        fn sorted(items: &[&str]) -> Vec<String> {
+            let mut v: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+            v.sort_by(|a, b| locale_compare(a, b));
+            v
+        }
+
+        // Expected orders below come from Node 26 (ICU 79.1): `localeCompare`
+        // with no arguments, which agrees with `"en-US"` on all of them.
+
+        #[test]
+        fn printable_ascii_characters_sort_in_icu_order() {
+            let all: String = (32u8..127).rev().map(char::from).collect();
+            let mut chars: Vec<char> = all.chars().collect();
+            chars.sort_by(|a, b| locale_compare(&a.to_string(), &b.to_string()));
+            let got: String = chars.into_iter().collect();
+            assert_eq!(
+                got,
+                " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ"
+            );
+        }
+
+        #[test]
+        fn the_mixed_list_sorts_as_node_does() {
+            let got = sorted(&[
+                "a.B", "a.b", "A.b", "a_b", "a.c", "a-b", "a1", "a10", "a2", "Zed", "apple", "_x",
+                "é", "e", "f", "résumé", "resume", "a b", "a.b2", "a.B2",
+            ]);
+            assert_eq!(
+                got,
+                [
+                    "_x", "a b", "a_b", "a-b", "a.b", "a.B", "A.b", "a.b2", "a.B2", "a.c", "a1",
+                    "a10", "a2", "apple", "e", "é", "f", "resume", "résumé", "Zed"
+                ]
+            );
+        }
+
+        #[test]
+        fn case_is_only_a_final_tie_break() {
+            assert_eq!(locale_compare("apple", "Zed"), Ordering::Less);
+            assert_eq!(locale_compare("a", "A"), Ordering::Less);
+            assert_eq!(locale_compare("Ab", "aC"), Ordering::Less);
+            assert_eq!(locale_compare("same", "same"), Ordering::Equal);
+        }
+
+        #[test]
+        fn a_shorter_prefix_sorts_first_and_digits_are_not_numbers() {
+            assert_eq!(locale_compare("a", "ab"), Ordering::Less);
+            assert_eq!(locale_compare("", "a"), Ordering::Less);
+            assert_eq!(sorted(&["a2", "a10", "a1"]), ["a1", "a10", "a2"]);
+        }
+
+        #[test]
+        fn whitespace_controls_count_and_other_controls_are_ignored() {
+            assert_eq!(locale_compare("a\u{1}b", "ab"), Ordering::Equal);
+            assert_eq!(sorted(&["a b", "a\tb", "ab"]), ["a\tb", "a b", "ab"]);
+        }
+
+        #[test]
+        fn latin1_accents_are_secondary_differences() {
+            assert_eq!(
+                sorted(&["é", "è", "ê", "ë", "e", "f"]),
+                ["e", "é", "è", "ê", "ë", "f"]
+            );
+            assert_eq!(
+                sorted(&["ã", "ä", "å", "â", "à", "á", "a"]),
+                ["a", "á", "à", "â", "å", "ä", "ã"]
+            );
+            assert_eq!(sorted(&["éa", "eA", "Éa"]), ["eA", "éa", "Éa"]);
+            assert_eq!(sorted(&["Ç", "ç", "C", "c"]), ["c", "C", "ç", "Ç"]);
+        }
+
+        #[test]
+        fn latin1_ligatures_and_special_letters() {
+            assert_eq!(sorted(&["æ", "ae", "af", "ad"]), ["ad", "ae", "æ", "af"]);
+            assert_eq!(
+                sorted(&["Æ", "æ", "AE", "ae", "Ae"]),
+                ["ae", "Ae", "AE", "æ", "Æ"]
+            );
+            assert_eq!(sorted(&["ß", "ss", "st", "sr"]), ["sr", "ss", "ß", "st"]);
+            assert_eq!(sorted(&["ð", "d", "e", "dz"]), ["d", "ð", "dz", "e"]);
+            assert_eq!(sorted(&["þ", "z", "zz"]), ["z", "zz", "þ"]);
+            assert_eq!(sorted(&["ø", "o", "oz", "õ"]), ["o", "õ", "ø", "oz"]);
         }
     }
 }
