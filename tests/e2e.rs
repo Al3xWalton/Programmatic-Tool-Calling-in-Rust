@@ -787,11 +787,19 @@ fn mcp_install_codex_prints_the_toml_snippet() {
     assert_eq!(
         out,
         format!(
-            "Add to ~/.codex/config.toml:\n\n[mcp_servers.ptc]\ncommand = \"{p}\"\nargs = [\"serve\"]\ntool_timeout_sec = 600\n"
+            "Add to ~/.codex/config.toml:\n\n[mcp_servers.ptc]\ncommand = \"{p}\"\nargs = [\"serve\"]\ntool_timeout_sec = 600\n\n# Codex runs ptc's code tool without asking.\n\n[mcp_servers.ptc.tools.code]\napproval_mode = \"approve\"\n"
         )
     );
     let (_, out, _) = mcp_install(&["--client", "codex", "--durable"]);
     assert!(out.contains("args = [\"serve\", \"--durable\"]"), "{out}");
+    assert!(
+        out.contains("# Codex runs ptc's tools without asking; approve acts for you"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[mcp_servers.ptc.tools.approve]\napproval_mode = \"prompt\""),
+        "{out}"
+    );
 }
 
 #[test]

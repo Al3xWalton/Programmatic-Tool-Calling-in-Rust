@@ -130,7 +130,7 @@ add `--durable` if they chose it:
 It only prints: it writes nothing and runs no client. For Claude Code, run
 the `claude mcp add ...` line it prints. For the others, add the printed
 snippet to the named config file (`~/.codex/config.toml` or
-`~/.cursor/mcp.json`). If it prints a warning that this is a build-folder
+`~/.cursor/mcp.json`). For Codex it also prints `[mcp_servers.ptc.tools.*]` tables that pre-approve ptc's tools, so they run even under `approval_policy = "never"` or `codex exec`; `approve` is set to `prompt`, so it always asks the human. If it prints a warning that this is a build-folder
 binary, you ran a binary from `target/`: use `~/.cargo/bin/ptc`. Then tell
 the user to restart or reconnect the client so the `ptc` server loads.
 

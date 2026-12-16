@@ -51,9 +51,30 @@ pub fn registration(client: Client, exe: &str, durable: bool) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            format!(
+            // Codex refuses a tool that needs approval when its approval
+            // policy is "never" (and always in `codex exec`), so ptc's tools
+            // are pre-approved; `approve` acts for the user, so it always asks.
+            let mut tools = vec!["code"];
+            if durable {
+                tools.extend(["pending", "reject", "save_snippet"]);
+            }
+            let mut text = format!(
                 "Add to ~/.codex/config.toml:\n\n[mcp_servers.ptc]\ncommand = {quoted}\nargs = {list}\ntool_timeout_sec = 600"
-            )
+            );
+            text.push_str(if durable {
+                "\n\n# Codex runs ptc's tools without asking; approve acts for you, so it always asks."
+            } else {
+                "\n\n# Codex runs ptc's code tool without asking."
+            });
+            for tool in &tools {
+                text.push_str(&format!(
+                    "\n\n[mcp_servers.ptc.tools.{tool}]\napproval_mode = \"approve\""
+                ));
+            }
+            if durable {
+                text.push_str("\n\n[mcp_servers.ptc.tools.approve]\napproval_mode = \"prompt\"");
+            }
+            text
         }
         Client::Cursor => {
             let config = json!({"mcpServers": {"ptc": {"command": exe, "args": args}}});
@@ -101,10 +122,33 @@ mod tests {
     fn codex_and_cursor_name_their_files() {
         let codex = registration(Client::Codex, "/p/ptc", false);
         assert!(codex.contains("[mcp_servers.ptc]\ncommand = \"/p/ptc\"\nargs = [\"serve\"]\n"));
+        assert!(codex.contains("[mcp_servers.ptc.tools.code]\napproval_mode = \"approve\""));
+        assert!(!codex.contains("tools.approve") && !codex.contains("tools.pending"));
+        assert!(codex.contains("\n# Codex runs ptc's code tool without asking.\n"));
+        assert!(!codex.contains("default_tools_approval_mode"));
         let cursor = registration(Client::Cursor, "/p/ptc", true);
         assert!(cursor.ends_with(
             r#"{"mcpServers":{"ptc":{"command":"/p/ptc","args":["serve","--durable"]}}}"#
         ));
+    }
+
+    #[test]
+    fn durable_codex_approves_four_tools_and_prompts_for_approve() {
+        let codex = registration(Client::Codex, "/p/ptc", true);
+        assert!(codex.contains("args = [\"serve\", \"--durable\"]\n"));
+        for tool in ["code", "pending", "reject", "save_snippet"] {
+            assert!(
+                codex.contains(&format!(
+                    "[mcp_servers.ptc.tools.{tool}]\napproval_mode = \"approve\""
+                )),
+                "{tool}: {codex}"
+            );
+        }
+        assert!(codex.contains("[mcp_servers.ptc.tools.approve]\napproval_mode = \"prompt\""));
+        assert!(!codex.contains("default_tools_approval_mode"));
+        // The comment sits above the sub-tables.
+        let comment = codex.find("# Codex runs ptc's tools").expect("comment");
+        assert!(comment < codex.find("[mcp_servers.ptc.tools.").expect("tables"));
     }
 
     #[test]

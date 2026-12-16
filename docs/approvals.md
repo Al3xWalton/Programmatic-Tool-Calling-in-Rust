@@ -253,6 +253,8 @@ The same rule holds on resume. The resumed run replays the script, and a pending
 
 The only check is the host's permission prompt on `approve`. The tool's description tells the model to ask the user first, but those are only words. If `approve` is allow-listed (for example by `mcp__ptc__*`), or the host runs without prompts, the model can approve its own calls.
 
+**In Codex,** `approve` asks a human, so under `approval_policy = "never"`, or in `codex exec`, it can't run. A run paused there is approved from Claude Code, which shares the runtime database, or from Codex run with `-c approval_policy="on-request"`. `ptc mcp install --client codex --durable` prints the per-tool `approval_mode` settings: `approve` for `code`, `pending`, `reject` and `save_snippet`, and `prompt` for `approve`.
+
 Paused runs that nobody answers are expired when `ptc serve --durable` starts. A run left paused for more than 24 hours is marked rejected.
 
 ## Rollback

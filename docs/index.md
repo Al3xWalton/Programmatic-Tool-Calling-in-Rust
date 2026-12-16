@@ -75,6 +75,8 @@ Register it with your coding agent:
 claude mcp add --scope user ptc -- ptc serve    # Claude Code
 # Codex: add [mcp_servers.ptc] with command = "ptc" and args = ["serve"]
 # to ~/.codex/config.toml
+# (`ptc mcp install --client codex` prints it, with the approval_mode tables
+# Codex needs to run ptc's tools)
 ```
 
 **Plain mode** is `ptc serve` on its own. The model gets one `code` tool, and every upstream tool is a method on the `codemode` namespace, named `<server>_<tool>`:
