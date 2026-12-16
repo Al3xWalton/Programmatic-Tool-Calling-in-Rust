@@ -64,6 +64,7 @@ use serde_json::{Map, Value};
 
 use crate::codec::{parse_for_storage, stringify_for_storage};
 use crate::js::{json_stringify, utf16_len, utf16_prefix};
+use crate::snippet::{SaveSnippetOptions, Snippet};
 
 // ---------------------------------------------------------------------------
 // Durable types
@@ -356,6 +357,29 @@ impl LogRow {
     }
 }
 
+/// A `cm_snippets` row, read by column name.
+struct SnippetRow {
+    name: String,
+    description: String,
+    code: String,
+    saved_at: i64,
+    input_schema: Option<String>,
+    connectors: Option<String>,
+}
+
+impl SnippetRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            name: row.get("name")?,
+            description: row.get("description")?,
+            code: row.get("code")?,
+            saved_at: row.get("saved_at")?,
+            input_schema: row.get("input_schema")?,
+            connectors: row.get("connectors")?,
+        })
+    }
+}
+
 // Rust port: the TypeScript casts the column text (`row.state as
 // ToolLogEntryState`); a Rust enum has to parse it, so an unknown value is an
 // error.
@@ -373,6 +397,18 @@ fn row_to_entry(row: LogRow) -> Result<ToolLogEntry, String> {
         requires_approval: row.requires_approval == 1,
         ephemeral: if row.ephemeral == 1 { Some(true) } else { None },
         state: parse_lowercase_enum(&row.state)?,
+    })
+}
+
+fn row_to_snippet(row: SnippetRow) -> Result<Snippet, String> {
+    Ok(Snippet {
+        name: row.name,
+        description: row.description,
+        code: row.code,
+        saved_at: row.saved_at,
+        input_schema: parse_for_storage(row.input_schema.as_deref())?,
+        // `row.connectors ?` is falsy for NULL and for "".
+        connectors: parse_string_list(row.connectors.as_deref())?,
     })
 }
 
@@ -985,6 +1021,60 @@ impl CodemodeRuntime {
     }
 
     // -----------------------------------------------------------------------
+    // Rollback — walk the log backward; the proxy tool calls revertAction.
+    // -----------------------------------------------------------------------
+
+    /// Return applied connector actions (not steps) in reverse order. Reads are
+    /// included but are harmless — the host's revertAction no-ops when a tool has
+    /// no `revert`, and only entries that actually reverted are marked.
+    pub async fn actions_to_revert(&self, execution_id: &str) -> Result<Vec<ToolLogEntry>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM cm_log
+          WHERE execution_id = ? AND state = 'applied' AND connector != ?
+          ORDER BY seq DESC",
+            )
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![execution_id, STEP_CONNECTOR], LogRow::from_row)
+            .map_err(|err| err.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| err.to_string())?;
+        rows.into_iter().map(row_to_entry).collect()
+    }
+
+    /// Mark an action reverted after the proxy tool has reverted it.
+    // Rust port: the two writes run in one transaction (see `begin`).
+    pub async fn mark_reverted(&self, seq: i64, execution_id: &str) -> Result<(), String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        if log_row(&tx, execution_id, seq)?.is_none() {
+            return Ok(());
+        }
+        set_entry_state(&tx, execution_id, seq, ToolLogEntryState::Reverted)?;
+        touch(&tx, execution_id)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    /// Mark a run as rolled back once the proxy tool has finished reverting its
+    /// actions, so the execution status reflects the rollback (rather than staying
+    /// "completed"/"error" with some entries quietly flipped to "reverted").
+    pub async fn mark_rolled_back(&self, execution_id: &str) -> Result<(), String> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE cm_executions SET status = 'rolled_back', updated_at = ?
+        WHERE id = ?",
+            params![now_ms(), execution_id],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Inspection + retention
     // -----------------------------------------------------------------------
 
@@ -1038,6 +1128,107 @@ impl CodemodeRuntime {
         let removed = prune_terminal(&tx, keep.unwrap_or(DEFAULT_MAX_EXECUTIONS), None)?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(removed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Snippets — durable, addressable saved scripts
+    // -----------------------------------------------------------------------
+
+    /// Promote an execution's code to a saved, addressable snippet. This is the
+    /// "save what ran" hook — the developer calls it (via runtime.saveSnippet)
+    /// after a script proves useful, so the model can re-run it later with
+    /// `codemode.run(name)`. The execution is named explicitly (its id comes from
+    /// the tool's output or `listExecutions()`). The execution's recorded
+    /// connector requirements carry over to the snippet so a later run can verify
+    /// they are still configured.
+    // Rust port: `description` defaults to `""` when `None`. The schema is
+    // stored through `to_stored` before the insert, so an oversized one fails
+    // with nothing written, as the TypeScript's argument list does.
+    pub async fn save_snippet(
+        &self,
+        name: &str,
+        options: SaveSnippetOptions,
+    ) -> Result<Snippet, String> {
+        let conn = self.lock();
+        let Some(row) = execution_row(&conn, &options.execution_id)? else {
+            return Err(format!(
+                "No execution \"{}\" to save from",
+                options.execution_id
+            ));
+        };
+        let snippet = Snippet {
+            name: name.to_string(),
+            description: options.description.unwrap_or_default(),
+            code: row.code,
+            saved_at: now_ms(),
+            input_schema: options.input_schema,
+            connectors: parse_string_list(row.connectors.as_deref())?,
+        };
+        // Snippet code is implicitly bounded (it is an execution's code, which
+        // `begin` caps); the schema is the only unbounded input here.
+        let stored_schema = to_stored("The snippet input schema", snippet.input_schema.as_ref())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO cm_snippets
+        (name, description, code, saved_at, input_schema, connectors)
+        VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                snippet.name,
+                snippet.description,
+                snippet.code,
+                snippet.saved_at,
+                stored_schema,
+                row.connectors
+            ],
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(snippet)
+    }
+
+    pub async fn get_snippet(&self, name: &str) -> Result<Option<Snippet>, String> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT * FROM cm_snippets WHERE name = ?",
+            params![name],
+            SnippetRow::from_row,
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+        .map(row_to_snippet)
+        .transpose()
+    }
+
+    pub async fn list_snippets(&self) -> Result<Vec<Snippet>, String> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT * FROM cm_snippets ORDER BY name")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], SnippetRow::from_row)
+            .map_err(|err| err.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| err.to_string())?;
+        rows.into_iter().map(row_to_snippet).collect()
+    }
+
+    // Rust port: the check and the delete run in one transaction (see `begin`).
+    pub async fn delete_snippet(&self, name: &str) -> Result<bool, String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let existed = tx
+            .query_row(
+                "SELECT 1 FROM cm_snippets WHERE name = ?",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?
+            .is_some();
+        tx.execute("DELETE FROM cm_snippets WHERE name = ?", params![name])
+            .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(existed)
     }
 }
 
@@ -2498,6 +2689,216 @@ mod tests {
             tick().await;
             assert_eq!(rt.expire_paused(Some(0)).await.unwrap().len(), 2);
             assert_eq!(rt.expire_paused(Some(0)).await, Ok(vec![]));
+        }
+    }
+
+    mod rollback {
+        use super::*;
+
+        async fn started() -> (CodemodeRuntime, String) {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = rt.begin("code", None).await.unwrap();
+            (rt, id)
+        }
+
+        async fn call(rt: &CodemodeRuntime, id: &str, seq: i64, connector: &str, done: bool) {
+            rt.decide(id, seq, connector, "m", None, false, false)
+                .await
+                .unwrap();
+            if done {
+                rt.record_result(id, seq, Some(&json!(seq))).await.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn actions_to_revert_lists_applied_connector_calls_newest_first() {
+            let (rt, id) = started().await;
+            call(&rt, &id, 0, "a", true).await;
+            call(&rt, &id, 1, STEP_CONNECTOR, true).await;
+            call(&rt, &id, 2, "b", true).await;
+            call(&rt, &id, 3, "c", true).await;
+            call(&rt, &id, 4, "d", false).await; // executing
+            call(&rt, &id, 5, "e", true).await;
+            rt.lock()
+                .execute("UPDATE cm_log SET state = 'reverted' WHERE seq = 3", [])
+                .unwrap();
+            rt.lock()
+                .execute("UPDATE cm_log SET state = 'pending' WHERE seq = 5", [])
+                .unwrap();
+            let seqs: Vec<i64> = rt
+                .actions_to_revert(&id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect();
+            assert_eq!(seqs, [2, 0]);
+            assert_eq!(rt.actions_to_revert("missing").await, Ok(vec![]));
+        }
+
+        #[tokio::test]
+        async fn mark_reverted_flips_one_entry() {
+            let (rt, id) = started().await;
+            call(&rt, &id, 0, "a", true).await;
+            call(&rt, &id, 1, "b", true).await;
+            assert_eq!(rt.mark_reverted(1, &id).await, Ok(()));
+            let state = rt.get_execution(&id).await.unwrap().unwrap();
+            assert_eq!(
+                state.log[0].as_ref().unwrap().state,
+                ToolLogEntryState::Applied
+            );
+            assert_eq!(
+                state.log[1].as_ref().unwrap().state,
+                ToolLogEntryState::Reverted
+            );
+        }
+
+        #[tokio::test]
+        async fn mark_reverted_on_a_missing_seq_does_nothing() {
+            let (rt, id) = started().await;
+            call(&rt, &id, 0, "a", true).await;
+            let before = rt.get_execution(&id).await.unwrap().unwrap();
+            assert_eq!(rt.mark_reverted(7, &id).await, Ok(()));
+            assert_eq!(rt.mark_reverted(0, "missing").await, Ok(()));
+            assert_eq!(rt.get_execution(&id).await.unwrap().unwrap(), before);
+        }
+
+        #[tokio::test]
+        async fn mark_rolled_back_sets_the_status() {
+            let (rt, id) = started().await;
+            rt.complete(&id, None, None).await.unwrap();
+            assert_eq!(rt.mark_rolled_back(&id).await, Ok(()));
+            let state = rt.get_execution(&id).await.unwrap().unwrap();
+            assert_eq!(state.status, ExecutionStatus::RolledBack);
+            assert_eq!(rt.mark_rolled_back("missing").await, Ok(()));
+        }
+    }
+
+    mod snippets {
+        use super::*;
+
+        fn options(execution_id: &str) -> SaveSnippetOptions {
+            SaveSnippetOptions {
+                description: None,
+                input_schema: None,
+                execution_id: execution_id.to_string(),
+            }
+        }
+
+        async fn run_with(
+            rt: &CodemodeRuntime,
+            code: &str,
+            connectors: Option<Vec<String>>,
+        ) -> String {
+            rt.begin(
+                code,
+                Some(BeginOptions {
+                    max_executions: None,
+                    connectors,
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn save_copies_the_code_and_connectors_and_round_trips() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = run_with(&rt, "async () => 1", Some(vec!["a".into(), "b".into()])).await;
+            let saved = rt
+                .save_snippet(
+                    "s",
+                    SaveSnippetOptions {
+                        description: Some("d".into()),
+                        input_schema: Some(json!({"type": "object"})),
+                        execution_id: id.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.name, "s");
+            assert_eq!(saved.description, "d");
+            assert_eq!(saved.code, "async () => 1");
+            assert_eq!(
+                saved.connectors,
+                Some(vec!["a".to_string(), "b".to_string()])
+            );
+            assert_eq!(saved.input_schema, Some(json!({"type": "object"})));
+            assert!(saved.saved_at > 0);
+            assert_eq!(rt.get_snippet("s").await, Ok(Some(saved)));
+            assert_eq!(rt.get_snippet("other").await, Ok(None));
+        }
+
+        #[tokio::test]
+        async fn the_description_defaults_to_empty_and_no_connectors_is_none() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = run_with(&rt, "x", None).await;
+            let saved = rt.save_snippet("s", options(&id)).await.unwrap();
+            assert_eq!(saved.description, "");
+            assert_eq!(saved.connectors, None);
+            assert_eq!(saved.input_schema, None);
+            assert_eq!(rt.get_snippet("s").await, Ok(Some(saved)));
+        }
+
+        #[tokio::test]
+        async fn saving_the_same_name_replaces_it() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let one = run_with(&rt, "one", None).await;
+            let two = run_with(&rt, "two", None).await;
+            rt.save_snippet("s", options(&one)).await.unwrap();
+            rt.save_snippet("s", options(&two)).await.unwrap();
+            let all = rt.list_snippets().await.unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].code, "two");
+        }
+
+        #[tokio::test]
+        async fn list_snippets_is_ordered_by_name() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = run_with(&rt, "x", None).await;
+            for name in ["b", "c", "a"] {
+                rt.save_snippet(name, options(&id)).await.unwrap();
+            }
+            let names: Vec<String> = rt
+                .list_snippets()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert_eq!(names, ["a", "b", "c"]);
+        }
+
+        #[tokio::test]
+        async fn delete_snippet_reports_whether_it_existed() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = run_with(&rt, "x", None).await;
+            rt.save_snippet("s", options(&id)).await.unwrap();
+            assert_eq!(rt.delete_snippet("s").await, Ok(true));
+            assert_eq!(rt.delete_snippet("s").await, Ok(false));
+            assert_eq!(rt.get_snippet("s").await, Ok(None));
+        }
+
+        #[tokio::test]
+        async fn a_missing_execution_is_an_error() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            assert_eq!(
+                rt.save_snippet("s", options("nope")).await,
+                Err("No execution \"nope\" to save from".to_string())
+            );
+        }
+
+        #[tokio::test]
+        async fn an_oversized_input_schema_fails_and_stores_nothing() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = run_with(&rt, "x", None).await;
+            let mut opts = options(&id);
+            opts.input_schema = Some(Value::String("a".repeat(1_000_001)));
+            assert_eq!(
+                rt.save_snippet("s", opts).await,
+                Err(too_large_message("The snippet input schema", 1_000_003))
+            );
+            assert_eq!(rt.list_snippets().await, Ok(vec![]));
         }
     }
 }
