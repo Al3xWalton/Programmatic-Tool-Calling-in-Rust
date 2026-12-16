@@ -39,8 +39,8 @@ pub use normalize::normalize_code;
 pub use resolve::resolve_provider;
 pub use run_code::run_code;
 pub use runtime::{
-    DEFAULT_MAX_EXECUTIONS, DEFAULT_PAUSED_TTL_MS, ExecutionState, ExecutionStatus,
-    MAX_DURABLE_VALUE_BYTES, PendingAction, ToolDecision, ToolLogEntry,
+    CodemodeRuntime, DEFAULT_MAX_EXECUTIONS, DEFAULT_PAUSED_TTL_MS, ExecutionState,
+    ExecutionStatus, MAX_DURABLE_VALUE_BYTES, PendingAction, ToolDecision, ToolLogEntry,
 };
 pub use shared::{CodeInput, CodeOutput, CreateCodeToolOptions};
 pub use snippet::{SaveSnippetOptions, Snippet};
