@@ -131,16 +131,28 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
     Ok(loaded)
 }
 
-/// A key under `[servers.<name>]` that mentions approval but isn't
-/// `requires_approval`.
+/// A key under `[servers.<name>]` that looks like a misspelt
+/// `requires_approval`: it isn't exactly that, and once lowercased with runs
+/// of one letter collapsed ("approval" becomes "aproval") it starts with
+/// "requir" or contains "aprov".
 fn misspelt_approval_key(table: &toml::Table, server: &str) -> Option<String> {
     table
         .get("servers")?
         .get(server)?
         .as_table()?
         .keys()
-        .find(|k| k.to_lowercase().contains("approv") && *k != "requires_approval")
+        .find(|k| *k != "requires_approval" && looks_like_approval_key(k))
         .cloned()
+}
+
+fn looks_like_approval_key(key: &str) -> bool {
+    let mut folded = String::new();
+    for c in key.to_lowercase().chars() {
+        if !folded.ends_with(c) {
+            folded.push(c);
+        }
+    }
+    folded.starts_with("requir") || folded.contains("aprov")
 }
 
 fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
@@ -321,9 +333,18 @@ disabled = true
 
     #[test]
     fn a_misspelt_approval_key_skips_the_server() {
-        for key in ["require_approval", "needs_approval", "RequiresApproval"] {
+        for key in [
+            "require_approval",
+            "needs_approval",
+            "RequiresApproval",
+            "requires_aproval",
+            "reqires_approval",
+            "required_approval",
+            "needs_aproval",
+            "auto_approve",
+        ] {
             let loaded = load_text(&format!(
-                "[servers.a]\ncommand = \"x\"\n{key} = [\"t\"]\n[servers.b]\ncommand = \"x\"\nfuture_key = 1\n"
+                "[servers.a]\ncommand = \"x\"\n{key} = [\"t\"]\n[servers.b]\ncommand = \"x\"\nfuture_key = 1\ntype = \"stdio\"\nprovider = \"p\"\ntimeout = 5\n"
             ))
             .unwrap();
             assert!(!loaded.servers.contains_key("a"), "{key}");
