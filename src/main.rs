@@ -4,6 +4,7 @@
 //! `config` and `upstream` are modules of the binary, not the library: they
 //! are ptc's own, not part of Code Mode's API.
 
+mod build;
 mod config;
 mod durable;
 mod upstream;
@@ -22,7 +23,7 @@ use ptc::truncate::truncate_result;
 use rmcp::ServiceExt;
 
 #[derive(Parser)]
-#[command(name = "ptc", version, about)]
+#[command(name = "ptc", version = build::VERSION_LINE, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

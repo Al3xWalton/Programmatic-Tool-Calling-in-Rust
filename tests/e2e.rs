@@ -639,3 +639,48 @@ async fn durable_refuses_a_db_dir_open_to_others() {
     let mode = std::fs::metadata(&open).expect("meta").permissions().mode();
     assert_eq!(mode & 0o777, 0o755);
 }
+
+#[test]
+fn version_prints_the_version_and_the_build_commit() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .arg("--version")
+        .output()
+        .expect("run ptc --version");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.trim_end();
+    let version = env!("CARGO_PKG_VERSION");
+    let stamp = line
+        .strip_prefix(&format!("ptc {version} ("))
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("unexpected --version output: {line:?}"));
+    if stamp == "unknown" {
+        return; // built without git
+    }
+    let git = std::process::Command::new("git")
+        .args([
+            "-C",
+            env!("CARGO_MANIFEST_DIR"),
+            "rev-parse",
+            "--short=7",
+            "HEAD",
+        ])
+        .output();
+    if let Some(git) = git.ok().filter(|o| o.status.success()) {
+        let short = String::from_utf8_lossy(&git.stdout).trim().to_owned();
+        assert!(
+            stamp.starts_with(&format!("{short} ")),
+            "{stamp:?} should start with {short}"
+        );
+    }
+    // `<short> YYYY-MM-DD`, then `, modified` on a dirty build.
+    let rest = stamp.split_once(' ').map_or("", |(_, r)| r);
+    let date = rest.strip_suffix(", modified").unwrap_or(rest);
+    let parts: Vec<&str> = date.split('-').collect();
+    assert!(
+        parts.len() == 3
+            && parts.iter().map(|p| p.len()).eq([4, 2, 2])
+            && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())),
+        "bad date in {stamp:?}"
+    );
+}
