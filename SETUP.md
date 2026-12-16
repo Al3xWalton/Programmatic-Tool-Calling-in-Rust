@@ -83,9 +83,10 @@ If the file exists, show it to the user (hide the values of `env` and
 Otherwise ask the user:
 
 1. Which MCP servers should ptc wrap? For each, you need either a `command`
-   (with its `args`, `env` and `cwd`) or a `url` (with `headers`). Each
-   server name must be a JavaScript identifier: letters, digits, `_` and `$`,
-   not starting with a digit.
+   (with its `args`, `env` and `cwd`) or a `url` (with `headers`). Scripts
+   use the server's name to call it, so ptc turns it into a JavaScript
+   identifier: `aws-mcp` becomes `aws_mcp` (ptc says so on stderr). Prefer
+   plain names.
 2. Which of their tools must wait for approval, such as tools that create,
    send or delete things? List each tool's name as the server lists it, in
    `requires_approval`. Approvals pause a run only in durable mode (step 6).
@@ -113,6 +114,9 @@ args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
 
 Set exactly one of `command` and `url` for each server, or `disabled = true`
 to keep an entry switched off. ptc only reads this file; it never writes it.
+A `command` server inherits ptc's whole environment as well as the `env` in
+its entry, so tell the user that if their shell holds secrets. ptc warns on
+stderr if the file is open to group or others.
 
 ## 6. Connect the MCP server to yourself
 
@@ -155,6 +159,9 @@ opens their browser:
 ~/.cargo/bin/ptc auth login <server>
 ```
 
+`ptc auth logout <server>` deletes the stored sign-in but does not revoke it
+at the server.
+
 **Do not run `ptc auth login` for them.** If their machine has no browser,
 they can add `--no-browser` and open the address it prints. Then run
 `ptc auth status` again to check, and reconnect the client so `ptc serve`
@@ -188,13 +195,15 @@ ptc, list my open pull requests and tell me which are waiting on review."*
 
 To update to the newest version, follow
 https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/UPDATE.md,
-or run `~/.cargo/bin/ptc update --apply` in a terminal.
+or run `~/.cargo/bin/ptc update --apply` in a terminal. That builds and runs
+the code on the repository's `main`.
 
 ## If something fails later
 
 - `ptc: server "<name>" skipped: ...`: that server's entry in
   `~/.ptc/config.toml` is wrong, and ptc left it out. The message says what
-  to fix: a name that is not a JavaScript identifier, both `command` and
+  to fix: a name that cannot be made into a JavaScript identifier (or two names that
+  become the same one), both `command` and
   `url` (or neither), an empty `requires_approval` entry, or a key that looks
   like a misspelt `requires_approval` (such as `require_approval`). Fix the
   file, then reconnect.

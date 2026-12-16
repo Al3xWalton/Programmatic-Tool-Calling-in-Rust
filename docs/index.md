@@ -31,7 +31,7 @@ const prs = await github.list_pull_requests({
 | **Connectors** | Types that bridge an external service (MCP server, OpenAPI spec, tool set, anything custom) into the sandbox as a global                           | Own their connection and credentials          |
 | **Runtime**    | The thing you hold onto: `runtime.tool()` for the model, `pending`/`approve`/`reject`/`rollback` for your app, and a durable log in a SQLite file  | Durable: survives restarts                    |
 
-The sandbox has **no network access**. Model code cannot `fetch`; every effect goes through a connector (which routes through the runtime's log) or through `codemode.step`. It also has no files, no environment and no `TextEncoder`, `URL`, `crypto` or `setInterval`. It does have `console`, `setTimeout`, `btoa` and `atob`.
+The sandbox itself has **no network access**. Model code cannot `fetch`; every effect goes through a connector (which routes through the runtime's log) or through `codemode.step`. The tools behind a connector can reach the network, because the MCP servers you wrap run outside the sandbox. See [SECURITY.md](../SECURITY.md). It also has no files, no environment and no `TextEncoder`, `URL`, `crypto` or `setInterval`. It does have `console`, `setTimeout`, `btoa` and `atob`.
 
 ## Configure it (developer)
 
@@ -41,7 +41,7 @@ There are two ways in. `ptc serve` needs no Rust. The library is for building yo
 
 `ptc serve` serves one MCP server over stdio, for Claude Code or Codex to start. It connects to the MCP servers in your config file and hands the model one `code` tool.
 
-The config is TOML, with one `[servers.<name>]` table per MCP server. ptc looks for it at `--config <path>`, then at the `PTC_CONFIG` environment variable, then at `~/.ptc/config.toml`. A missing file means no servers.
+The config is TOML, with one `[servers.<name>]` table per MCP server. ptc looks for it at `--config <path>`, then at the `PTC_CONFIG` environment variable, then at `~/.ptc/config.toml`. A missing file means no servers. A `command` server inherits ptc's whole environment as well as its `env`, and ptc warns on stderr if the file is open to group or others (keep it mode 0600).
 
 ```toml
 [servers.github]
@@ -207,7 +207,7 @@ That's the whole developer surface: a connector type, `create_codemode_runtime`,
 
 The library's `approve` takes only an execution id. The `approve` tool that `ptc serve --durable` exposes is stricter: the caller must repeat the pending action, so the host's permission prompt shows what is being approved. See [Approvals](./approvals.md).
 
-`runtime.tool(None)` returns a `CodemodeTool` with a `description`, an `input_schema` (`{ code: string }`) and an async `execute`. ptc depends on no AI SDK. `CodemodeTool` is a plain struct, and `ProxyToolInputSchema` stands in for the Standard Schema object. `create_code_tool` and `ai_tools` are the port of Code Mode's `ai.ts`.
+`runtime.tool(None)` returns a `CodemodeTool` with a `description`, an `input_schema` (`{ code: string }`) and an async `execute`. ptc depends on no AI SDK. `CodemodeTool` is a plain struct, and `ProxyToolInputSchema` stands in for the Standard Schema object. `create_code_tool` and `ai_tools` follow Code Mode's `ai.ts`.
 
 ## Use it (what the model writes)
 

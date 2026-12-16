@@ -4,6 +4,12 @@ You are updating an installed **ptc** (the `ptc` binary) to the newest
 version. Follow these steps in order. Run each command, check its result,
 and stop with a clear message to the user if a step fails.
 
+Updating builds and runs the code on the repository's `main` branch (`git
+pull`, then `make install`), so only do it for a repository the user trusts.
+ptc checks that the folder is the ptc source before and after the pull, and
+prints `building commit <sha> from <remote>`; if the remote is not the one you
+expect, stop and tell the user.
+
 The user's `~/.ptc/config.toml` and the durable runtime's database are kept:
 updating replaces only the `ptc` program.
 
@@ -76,6 +82,8 @@ cd ~/Programmatic-Tool-Calling-in-Rust && git pull --ff-only origin main
 
 - `<dir> has uncommitted changes; commit or stash them first`: tell the user
   and stop. Do not discard their changes.
+- `<dir> is not the ptc source ...`: the folder's `Cargo.toml` doesn't name the
+  `ptc` package, so nothing was built. Tell the user and stop.
 - `<dir> is on <branch>, not main; switch it to main first`, or `<dir> is on
   a detached HEAD, not main; switch it to main first`: ask the user before
   running `git switch main`.

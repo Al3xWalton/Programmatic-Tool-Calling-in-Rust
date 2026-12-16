@@ -7,8 +7,10 @@ tools of the MCP servers you configure, chains them, filters the results and
 returns only what it needs, so it can answer
 questions like `which of my open pull requests have failing checks?` or
 `which files in my project mention the old API name?`. The script
-runs in QuickJS and can never touch the network, your files or your
-environment: the only thing it can reach is the MCP servers in your config.
+runs in QuickJS with no network, files or environment of its own: the only
+thing it can reach is the tools of the MCP servers in your config (which can
+themselves reach files and the network). See [SECURITY.md](SECURITY.md) for
+what is and isn't protected.
 
 **Set it up with an agent.** Paste this into Claude Code, Codex or Cursor:
 
@@ -79,7 +81,8 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
 ```
 
-A `url` server that needs a browser sign-in (OAuth) is signed in with
+A `command` server inherits ptc's environment as well as its `env`. A `url`
+server that needs a browser sign-in (OAuth) is signed in with
 `ptc auth login <server>`. See [docs/connectors.md](docs/connectors.md).
 
 Connect an agent (prints the exact command or config for your client)
@@ -112,12 +115,15 @@ client.
 - `mcp install --client claude|codex|cursor [--durable]`: print the command
   or config that registers ptc with a client.
 - `auth login <server> [--no-browser]`: sign in to one `url` server in your
-  browser. `--no-browser` prints the address instead of opening it.
+  browser. `--no-browser` prints the address instead of opening it. The
+  `auth` commands take `--config PATH` too.
 - `auth status [--json]`: show which `url` servers are signed in, need a
   sign-in or use `headers`. It makes no network calls and prints no token.
-- `auth logout <server>`: delete that server's stored sign-in.
+- `auth logout <server>`: delete that server's stored sign-in. This removes
+  the local file only; it does not revoke the token at the server.
 - `update [--apply] [--json]`: check for a newer version, and with `--apply`
-  pull `main` and reinstall. `--json` prints the report as JSON (not with
+  pull `main` and reinstall (this builds and runs the code on `main`: see
+  [SECURITY.md](SECURITY.md)). `--json` prints the report as JSON (not with
   `--apply`).
 - `--version`: print the version, commit and date of the build.
 - `--help`: see every option.
@@ -135,7 +141,8 @@ left out, so scripts cannot see or call them. In durable mode a script that
 calls a listed tool pauses, the agent shows you the action, and the run
 continues only after `approve`. See [docs/approvals.md](docs/approvals.md).
 Scripts run in a fresh QuickJS runtime with no network, files or
-environment: see [docs/runtime.md](docs/runtime.md). Runs that worked can be
+environment of their own: see [docs/runtime.md](docs/runtime.md) and
+[SECURITY.md](SECURITY.md). Runs that worked can be
 saved and reused by name: see [docs/snippets.md](docs/snippets.md).
 
 ptc is also a Rust library that mirrors Code Mode's API, for building your
@@ -148,6 +155,7 @@ own host and writing your own connectors: see
   without notice, and parts of this tool may stop working. There is no
   warranty: see `LICENSE`.
 - Not affiliated with or endorsed by Cloudflare.
+- To report a security problem, see [SECURITY.md](SECURITY.md).
 - Inspired by Cloudflare's Code Mode (`@cloudflare/codemode` 0.5.9). Where
   ptc differs is listed in `docs/`. See `NOTICE`.
 - MIT. See `LICENSE` and `NOTICE`.
