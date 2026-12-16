@@ -2,23 +2,20 @@
 //! compile time by `build.rs`. Binary-private, not part of the port.
 
 /// The crate version, e.g. `0.2.0`.
-#[allow(dead_code)] // read by the update check
+#[cfg(test)]
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Full git commit hash this build came from, or `unknown`.
-#[allow(dead_code)] // read by the update check
 pub const COMMIT: &str = env!("PTC_COMMIT");
 
 /// Commit date as `YYYY-MM-DD`, or `unknown`.
-#[allow(dead_code)] // read by the update check
+#[cfg(test)]
 pub const COMMIT_DATE: &str = env!("PTC_COMMIT_DATE");
 
 /// True if the source differed from the commit when the stamp was made.
-#[allow(dead_code)] // read by the update check
 pub const DIRTY: bool = !env!("PTC_DIRTY").is_empty();
 
 /// The folder the source was built from.
-#[allow(dead_code)] // read by the update check
 pub const SOURCE_DIR: &str = env!("PTC_SOURCE_DIR");
 
 /// What `ptc --version` prints after the name, e.g.

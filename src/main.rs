@@ -8,6 +8,7 @@ mod build;
 mod config;
 mod durable;
 mod install;
+mod update;
 mod upstream;
 
 use std::path::PathBuf;
@@ -52,6 +53,17 @@ enum Command {
         #[arg(long, value_name = "PATH", requires = "durable")]
         db_dir: Option<PathBuf>,
     },
+    /// Check for a newer ptc on GitHub, and with --apply install it.
+    Update {
+        /// Pull the newest main and reinstall (`git pull --ff-only` and
+        /// `make install`). Refuses a clone with uncommitted changes, on
+        /// another branch or on a detached HEAD.
+        #[arg(long)]
+        apply: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Work with ptc's MCP registration.
     Mcp {
         #[command(subcommand)]
@@ -83,6 +95,7 @@ async fn main() -> ExitCode {
             durable,
             db_dir,
         } => serve(config, timeout, durable, db_dir).await,
+        Command::Update { apply, json } => update::run(apply, json),
         Command::Mcp {
             command: McpCommand::Install { client, durable },
         } => install::run(client, durable),

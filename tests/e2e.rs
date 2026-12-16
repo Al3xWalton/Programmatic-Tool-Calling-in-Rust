@@ -770,3 +770,17 @@ fn mcp_install_rejects_an_unknown_or_missing_client() {
     let (code, _, _) = mcp_install(&[]);
     assert_eq!(code, Some(2));
 }
+
+#[test]
+fn update_rejects_apply_with_json_before_running_git() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["update", "--apply", "--json"])
+        .output()
+        .expect("run ptc update");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "ptc: --apply prints progress, not JSON; run it without --json"
+    );
+}
