@@ -4,6 +4,7 @@
 //! Modules are added as they are ported.
 
 pub mod codec;
+pub mod connectors;
 pub mod executor;
 pub mod executor_types;
 pub mod js;
@@ -19,6 +20,10 @@ pub mod tool_types;
 pub mod truncate;
 pub mod utils;
 
+pub use connectors::{
+    ConnectorDescription, DescribeOutput, ExecutionEndStatus, PassEndStatus, SearchOutput,
+    SearchResult, ToolAnnotations, ToolExecuteContext,
+};
 pub use executor::{QuickJsExecutor, QuickJsExecutorOptions, ToolDispatcher, ToolProvider};
 pub use executor_types::{
     ConnectorBinding, ExecuteOptions, ExecuteResult, Executor, ResolvedProvider,
