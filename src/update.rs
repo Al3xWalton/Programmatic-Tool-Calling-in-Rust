@@ -328,8 +328,40 @@ pub fn render(status: &Status) -> String {
     out
 }
 
+/// Fails unless `dir/Cargo.toml` names the `ptc` package: `--apply` runs
+/// `make install` there, so it must not be some other project's folder.
+fn check_is_ptc(dir: &Path, when: &str) -> Result<()> {
+    let name = std::fs::read_to_string(dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned));
+    if name.as_deref() != Some("ptc") {
+        bail!(
+            "{} is not the ptc source{when}: its Cargo.toml doesn't name the `ptc` package, so nothing was built; point PTC_SOURCE_DIR at your ptc clone",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// A remote URL for printing: control characters removed, and the
+/// `user:token@` of an `https://user:token@host/...` address left out. The
+/// path stays, since it says which repository is built.
+fn shown(url: &str) -> String {
+    let url: String = url.chars().filter(|c| !c.is_control()).collect();
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let end = rest.find('/').unwrap_or(rest.len());
+            let host = rest[..end].rsplit('@').next().unwrap_or("");
+            format!("{scheme}://{host}{}", &rest[end..])
+        }
+        None => url,
+    }
+}
+
 /// Pulls `main` in `dir` and runs `install` there. Refuses, changing nothing,
-/// unless `dir` is a clean clone on `main`.
+/// unless `dir` is a ptc clone that is clean and on `main`. Tells the remote
+/// and the commit it is about to build.
 pub fn apply_in(
     dir: &Path,
     install: &mut dyn FnMut(&Path) -> Result<()>,
@@ -341,6 +373,7 @@ pub fn apply_in(
             dir.display()
         );
     }
+    check_is_ptc(dir, "")?;
     let dirty = git(
         dir,
         &["status", "--porcelain", "--untracked-files=no"],
@@ -374,6 +407,11 @@ pub fn apply_in(
         true,
     )
     .map_err(anyhow::Error::msg)?;
+    // The pull may have changed what the folder is.
+    check_is_ptc(dir, " after the pull")?;
+    let remote = git(dir, &["remote", "get-url", "origin"], false).unwrap_or_default();
+    let commit = git(dir, &["rev-parse", "HEAD"], false).unwrap_or_default();
+    progress(&format!("building commit {commit} from {}", shown(&remote)));
     progress("make install (a few minutes)");
     install(dir).context(
         "`make install` failed; the code was updated, but the new build may not be installed",
@@ -444,6 +482,11 @@ mod tests {
             f.git(&f.root, &["init", "-b", "main", "work"]);
             let origin = f.root.join("origin.git").display().to_string();
             f.git(&f.work(), &["remote", "add", "origin", &origin]);
+            fs::write(
+                f.work().join("Cargo.toml"),
+                "[package]\nname = \"ptc\"\nversion = \"0.2.0\"\n",
+            )
+            .unwrap();
             f.commit(&f.work(), "first");
             f.git(&f.work(), &["push", "origin", "main"]);
             f.git(&f.root, &["clone", &origin, "clone"]);
@@ -654,6 +697,76 @@ mod tests {
             fs::read_to_string(f.clone_dir().join("notes.txt")).unwrap(),
             "mine"
         );
+    }
+
+    #[test]
+    fn apply_refuses_a_folder_that_is_not_ptc_before_pulling() {
+        let f = Fixture::new("notptc");
+        fs::write(f.work().join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        f.commit(&f.work(), "second");
+        f.push();
+        // The clone's own Cargo.toml is another project's.
+        fs::write(
+            f.clone_dir().join("Cargo.toml"),
+            "[package]\nname = \"not-ptc\"\n",
+        )
+        .unwrap();
+        f.git(&f.clone_dir(), &["commit", "-qam", "rename"]);
+        let before = f.head(&f.clone_dir());
+        let mut installs = 0;
+        let err = apply(&f.clone_dir(), &mut installs).unwrap_err();
+        assert!(err.to_string().contains("is not the ptc source"), "{err}");
+        assert_eq!(installs, 0);
+        assert_eq!(f.head(&f.clone_dir()), before, "nothing was pulled");
+        // No Cargo.toml at all is refused the same way.
+        fs::remove_file(f.clone_dir().join("Cargo.toml")).unwrap();
+        f.git(&f.clone_dir(), &["commit", "-qam", "drop"]);
+        let err = apply(&f.clone_dir(), &mut installs).unwrap_err();
+        assert!(err.to_string().contains("is not the ptc source"), "{err}");
+        assert_eq!(installs, 0);
+    }
+
+    #[test]
+    fn a_pull_that_turns_the_folder_into_another_project_is_not_built() {
+        let f = Fixture::new("turned");
+        fs::write(f.work().join("Cargo.toml"), "[package]\nname = \"other\"\n").unwrap();
+        f.commit(&f.work(), "second");
+        f.push();
+        let mut installs = 0;
+        let err = apply(&f.clone_dir(), &mut installs).unwrap_err();
+        assert!(err.to_string().contains("after the pull"), "{err}");
+        assert_eq!(installs, 0);
+    }
+
+    #[test]
+    fn apply_says_the_remote_and_commit_it_builds_without_a_token() {
+        let f = Fixture::new("says");
+        let second = f.commit(&f.work(), "second");
+        f.push();
+        f.git(
+            &f.clone_dir(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &format!("file://{}", f.root.join("origin.git").display()),
+            ],
+        );
+        let mut lines = Vec::new();
+        apply_in(&f.clone_dir(), &mut |_| Ok(()), &mut |m| {
+            lines.push(m.to_owned())
+        })
+        .unwrap();
+        let said = lines.join("\n");
+        assert!(
+            said.contains(&format!("building commit {second} from file://")),
+            "{said}"
+        );
+        assert_eq!(
+            shown("https://user:TOKEN@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(shown("git@github.com:a/b.git"), "git@github.com:a/b.git");
     }
 
     #[test]
