@@ -548,8 +548,9 @@ impl QuickJsExecutor {
         // Sandbox-side preludes (e.g. codemode.step) injected after proxy setup.
         let prelude_inits: Vec<String> = providers
             .iter()
-            .filter(|p| !connector_names.contains(p.name.as_str()) && p.prelude.is_some())
-            .filter_map(|p| p.prelude.clone())
+            // `p.prelude` truthiness: an empty prelude is skipped.
+            .filter(|p| !connector_names.contains(p.name.as_str()))
+            .filter_map(|p| p.prelude.clone().filter(|prelude| !prelude.is_empty()))
             .collect();
 
         // Generate Proxy globals for connector-backed namespaces.
@@ -2053,8 +2054,156 @@ mod tests {
         }
     }
 
-    // Rust port: not ported yet (next part): the tests of `describe("tool
-    // calls left pending when the program returns")`.
+    mod tool_calls_left_pending_when_the_program_returns {
+        use super::*;
+
+        async fn wait_for(check: impl Fn() -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !check() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            check()
+        }
+
+        // Rust port: Workers calls `[Symbol.dispose]` on a host target once
+        // the sandbox holds no reference to it. Here the sandbox is the
+        // QuickJS thread, so "released" is the test's `Arc` count dropping
+        // back to 1 once the run has ended and the thread let go.
+
+        /// A connector binding whose `ping` never settles on the host.
+        #[derive(Default)]
+        struct HangingConnector {
+            calls: Mutex<Vec<(String, Option<Value>)>>,
+        }
+
+        impl ConnectorTarget for HangingConnector {
+            fn call_tool(
+                &self,
+                method: String,
+                args: Option<Value>,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                self.calls.lock().unwrap().push((method, args));
+                Box::pin(std::future::pending())
+            }
+        }
+
+        fn connectors(conn: &Arc<HangingConnector>) -> Option<ExecuteOptions> {
+            Some(ExecuteOptions {
+                connectors: vec![ConnectorBinding {
+                    name: "t".to_string(),
+                    binding: Arc::clone(conn) as Arc<dyn ConnectorTarget>,
+                }],
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn releases_the_sandbox_s_hold_on_a_connector_whose_call_is_still_pending() {
+            let conn = Arc::new(HangingConnector::default());
+            let result = executor()
+                .execute(
+                    r#"async () => { t.ping({ x: "slow" }); return 1 }"#,
+                    vec![],
+                    connectors(&conn),
+                )
+                .await;
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(json!(1)));
+
+            // The unawaited call still reaches the host (fire-and-forget works)...
+            assert!(wait_for(|| !conn.calls.lock().unwrap().is_empty()).await);
+            assert_eq!(
+                *conn.calls.lock().unwrap(),
+                vec![("ping".to_string(), Some(json!({ "x": "slow" })))]
+            );
+            // ...and although the host never settles it, the sandbox must not stay
+            // in flight on it once the program has returned.
+            assert!(wait_for(|| Arc::strong_count(&conn) == 1).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn releases_the_sandbox_s_hold_on_a_provider_whose_call_is_still_pending() {
+            let marker = Arc::new(());
+            let calls = Arc::new(Mutex::new(0));
+            let hang = {
+                let marker = Arc::clone(&marker);
+                let calls = Arc::clone(&calls);
+                tool_fn(move |_| {
+                    let _held = Arc::clone(&marker);
+                    *calls.lock().unwrap() += 1;
+                    std::future::pending()
+                })
+            };
+            let result = executor()
+                .execute(
+                    "async () => { codemode.hang({}); return 1 }",
+                    vec![codemode_provider(vec![("hang", hang)])],
+                    None,
+                )
+                .await;
+            assert_eq!(result.result, Some(json!(1)));
+            assert!(wait_for(|| *calls.lock().unwrap() > 0).await);
+            assert!(wait_for(|| Arc::strong_count(&marker) == 1).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn does_not_leak_across_many_programs_that_leave_a_connector_call_pending() {
+            let executor = executor();
+            let conn = Arc::new(HangingConnector::default());
+            // More than the 10 concurrent Dynamic Workers a Durable Object may have.
+            for i in 0..12 {
+                let result = executor
+                    .execute(
+                        &format!("async () => {{ t.ping({{ i: {i} }}); return {i} }}"),
+                        vec![],
+                        connectors(&conn),
+                    )
+                    .await;
+                assert_eq!(result.result, Some(json!(i)));
+            }
+            assert!(wait_for(|| Arc::strong_count(&conn) == 1).await);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn still_delivers_results_for_connector_calls_the_program_awaits() {
+            // `release` is the TypeScript's `release`: set once the call
+            // has arrived, fired by the test.
+            #[derive(Default)]
+            struct Waiting {
+                release: Mutex<Option<oneshot::Sender<()>>>,
+            }
+            impl ConnectorTarget for Waiting {
+                fn call_tool(
+                    &self,
+                    _method: String,
+                    _args: Option<Value>,
+                ) -> BoxFuture<'static, Result<Value, String>> {
+                    let (tx, rx) = oneshot::channel::<()>();
+                    *self.release.lock().unwrap() = Some(tx);
+                    Box::pin(async move {
+                        let _ = rx.await;
+                        Ok(json!({ "pong": true }))
+                    })
+                }
+            }
+            let binding = Arc::new(Waiting::default());
+            let options = Some(ExecuteOptions {
+                connectors: vec![ConnectorBinding {
+                    name: "t".to_string(),
+                    binding: Arc::clone(&binding) as Arc<dyn ConnectorTarget>,
+                }],
+            });
+            let exec = executor();
+            let pending = exec.execute("async () => await t.ping({})", vec![], options);
+            let driver = async {
+                assert!(wait_for(|| binding.release.lock().unwrap().is_some()).await);
+                let release = binding.release.lock().unwrap().take().unwrap();
+                let _ = release.send(());
+            };
+            let (result, ()) = tokio::join!(pending, driver);
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(json!({ "pong": true })));
+        }
+    }
 
     // Rust port: extra tests (not in executor.test.ts)
 
@@ -2306,6 +2455,23 @@ mod tests {
             assert_eq!(result.result, Some(json!(1)));
             // Let the abandoned host call finish after the sandbox is gone.
             tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_empty_prelude_is_skipped_like_a_missing_one() {
+            let mut p = codemode_provider(vec![]);
+            p.prelude = Some(String::new());
+            let result = executor().execute("async () => 5", vec![p], None).await;
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(json!(5)));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn deep_recursion_comes_back_as_an_error() {
+            let result = run("async () => { const f = () => f(); return f(); }").await;
+            let error = result.error.expect("an error");
+            assert!(error.to_lowercase().contains("stack"), "{error}");
+            assert_eq!(result.result, None);
         }
 
         #[tokio::test(flavor = "multi_thread")]
