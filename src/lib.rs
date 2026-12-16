@@ -2,3 +2,7 @@
 //! cloudflare/agents commit 4d40001), MIT-licensed like the original.
 //!
 //! Modules are added as they are ported.
+
+pub mod utils;
+
+pub use utils::sanitize_tool_name;
