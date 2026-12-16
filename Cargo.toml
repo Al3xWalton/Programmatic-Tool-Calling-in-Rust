@@ -15,6 +15,10 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23.1"
+oxc_allocator = "0.163.0"
+oxc_ast = "0.163.0"
+oxc_parser = "0.163.0"
+oxc_span = "0.163.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 
