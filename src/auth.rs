@@ -247,6 +247,22 @@ pub fn plain(error: &impl std::fmt::Display) -> String {
     origins_only(&text)
 }
 
+/// Whether `url` is an address on this machine (`localhost`, `127.0.0.0/8`
+/// or `::1`). Anything that doesn't parse is not.
+pub fn is_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// `text` with the path, query, fragment and any `user:pass@` of each
 /// `http(s)://` address removed.
 fn origins_only(text: &str) -> String {
@@ -431,6 +447,29 @@ mod tests {
             "error sending request for url (http://127.0.0.1:1) and \"https://Example.com\" then http://h"
         );
         assert_eq!(plain(&"no address here"), "no address here");
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for yes in [
+            "http://127.0.0.1:8080/mcp",
+            "http://127.1.2.3/",
+            "http://localhost/x",
+            "http://LOCALHOST:3/x",
+            "http://[::1]:9/mcp",
+        ] {
+            assert!(is_loopback(yes), "{yes}");
+        }
+        for no in [
+            "http://example.com/mcp",
+            "http://10.0.0.5/",
+            "http://localhost.evil.com/",
+            "http://127.0.0.1.evil.com/",
+            "http://[::2]/",
+            "not a url",
+        ] {
+            assert!(!is_loopback(no), "{no}");
+        }
     }
 
     #[test]

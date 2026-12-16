@@ -42,7 +42,7 @@ use ptc::executor_types::BoxFuture;
 use ptc::sanitize_tool_name;
 use serde_json::Value;
 
-use crate::auth::{Store, plain};
+use crate::auth::{Store, is_loopback, plain};
 use crate::config::{ServerConfig, script_name};
 
 /// How long one server may take to start and list its tools.
@@ -54,6 +54,11 @@ const STDERR_KEPT: usize = 5;
 const STDERR_SHOWN: usize = 3;
 /// Characters kept of each stderr line shown.
 const STDERR_LINE_CHARS: usize = 200;
+/// Longest stderr line forwarded, in characters; the rest is cut.
+const FORWARD_LINE_CHARS: usize = 4_000;
+/// Bytes read of one stderr line before the rest is skipped unread into
+/// memory: room for 4,000 characters of any width.
+const FORWARD_LINE_BYTES: usize = 4 * FORWARD_LINE_CHARS;
 /// How long to wait for a dead server's last stderr lines to arrive.
 const STDERR_SETTLE: Duration = Duration::from_millis(500);
 
@@ -97,17 +102,10 @@ impl StderrTail {
             // loop: the pipe stays drained until EOF or a real I/O error.
             let mut reader = BufReader::new(stderr);
             let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&buf);
-                        let line = text.trim_end_matches(['\n', '\r']).to_string();
-                        eprintln!("{line}");
-                        tail.push(line);
-                    }
-                }
+            while let Ok(Some(cut)) = read_capped_line(&mut reader, &mut buf).await {
+                let line = forwarded_line(&buf, cut);
+                eprintln!("{line}");
+                tail.push(line);
             }
             let _ = tail.closed_tx.send(true);
         });
@@ -125,6 +123,51 @@ impl StderrTail {
             .map(|l| l.iter().cloned().collect())
             .unwrap_or_default();
         stderr_reason(&lines)
+    }
+}
+
+/// Reads one line into `buf` (cleared first), keeping at most
+/// `FORWARD_LINE_BYTES` of it and discarding the rest as it arrives, so an
+/// endless line can't grow memory. `Ok(None)` at the end of the stream;
+/// `Ok(Some(cut))` otherwise, `cut` being whether bytes were dropped.
+async fn read_capped_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let (mut cut, mut seen) = (false, false);
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(seen.then_some(cut));
+        }
+        seen = true;
+        let (used, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        let room = FORWARD_LINE_BYTES.saturating_sub(buf.len());
+        let keep = used.min(room);
+        buf.extend_from_slice(&chunk[..keep]);
+        cut |= keep < used && !(done && keep + 1 == used);
+        reader.consume(used);
+        if done {
+            return Ok(Some(cut));
+        }
+    }
+}
+
+/// One stderr line as ptc forwards it: lossy UTF-8, control characters and
+/// URL paths removed (see [`plain`]), at most `FORWARD_LINE_CHARS`
+/// characters, with a marker when anything was cut.
+fn forwarded_line(raw: &[u8], cut: bool) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let text = plain(&text.trim_end_matches(['\n', '\r']));
+    if cut || text.chars().count() > FORWARD_LINE_CHARS {
+        let kept: String = text.chars().take(FORWARD_LINE_CHARS).collect();
+        format!("{kept} [line cut]")
+    } else {
+        text
     }
 }
 
@@ -452,6 +495,12 @@ const RESERVED_NAME: &str = "codemode";
 /// server's key in the config, which also names its stored sign-in.
 async fn open(name: &str, cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
     if let Some(url) = &cfg.url {
+        if url.trim_start().to_ascii_lowercase().starts_with("http://") && !is_loopback(url) {
+            eprintln!(
+                "ptc: server \"{name}\" uses {}, which is not encrypted: its headers and tokens travel in cleartext; use https:// if the server offers it",
+                plain(url)
+            );
+        }
         let mut headers = HashMap::new();
         for (k, v) in &cfg.headers {
             let name = http::HeaderName::try_from(k.as_str())
@@ -631,10 +680,12 @@ impl ServerHandler for Hub {
     }
 }
 
-/// Hides secrets in text from a server before it reaches the model: bearer
-/// tokens, values after `token=`, `key=`, `secret=` and `password=`, `sk-` and
-/// `ghp_` tokens, and any run of 24 or more letters and digits mixing both.
-/// Ordinary words, paths and URLs stay readable.
+/// Best-effort masking of the secret shapes it recognises in text from a
+/// server: bearer tokens, values after `token=`, `key=`, `secret=` and
+/// `password=`, `sk-` and `ghp_` tokens, and any run of 24 or more letters
+/// and digits mixing both. It is a heuristic, not a guarantee: a secret in any
+/// other shape (a short password, a word) passes through unchanged. Ordinary
+/// words, paths and URLs stay readable.
 fn redact(text: &str) -> String {
     const HIDDEN: &str = "[redacted]";
     let is_value_end = |c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';');
@@ -1025,6 +1076,46 @@ mod tests {
             .expect_err("sh is not an MCP server");
         let reason = format!("{err:#}{}", tail.explain().await);
         assert!(reason.contains("sign-in expired"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn an_endless_line_is_read_in_bounded_memory_and_cut() {
+        let mut data = vec![b'a'; FORWARD_LINE_BYTES * 3 + 7];
+        data.extend_from_slice(b"\nnext\nexact\n");
+        let mut reader = tokio::io::BufReader::with_capacity(64, &data[..]);
+        let mut buf = Vec::new();
+        let cut = read_capped_line(&mut reader, &mut buf).await.unwrap();
+        assert_eq!(cut, Some(true));
+        assert_eq!(buf.len(), FORWARD_LINE_BYTES);
+        let line = forwarded_line(&buf, true);
+        assert!(line.ends_with(" [line cut]"));
+        assert_eq!(
+            line.chars().count(),
+            FORWARD_LINE_CHARS + " [line cut]".len()
+        );
+        // The next lines are read normally.
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(forwarded_line(&buf, false), "next");
+        assert_eq!(
+            read_capped_line(&mut reader, &mut buf).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(read_capped_line(&mut reader, &mut buf).await.unwrap(), None);
+    }
+
+    #[test]
+    fn a_forwarded_line_loses_escapes_and_url_paths() {
+        let line = forwarded_line(
+            b"\x1b[31mfail\x1b[0m at http://h:1/p?key=SECRETQ\r\n",
+            false,
+        );
+        assert_eq!(line, "[31mfail[0m at http://h:1");
+        let long = "x".repeat(FORWARD_LINE_CHARS + 1);
+        assert!(forwarded_line(long.as_bytes(), false).ends_with(" [line cut]"));
+        assert_eq!(forwarded_line(&[0xff, b'a'], false), "\u{fffd}a");
     }
 
     #[test]

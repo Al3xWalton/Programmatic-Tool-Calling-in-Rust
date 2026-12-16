@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::auth::{Store, auth_dir, plain};
+use crate::auth::{Store, auth_dir, is_loopback, plain};
 use crate::config::{self, ServerConfig};
 
 /// How long login waits for the browser to come back.
@@ -130,10 +130,22 @@ fn is_web_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
+/// Whether `url` may be handed to the opener: `https://` always, `http://`
+/// only for a loopback host, since a cleartext sign-in page elsewhere could
+/// be altered on the way.
+fn may_open(url: &str) -> bool {
+    is_web_url(url)
+        && (url
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("https://")
+            || is_loopback(url.trim()))
+}
+
 /// Opens `url` with the system opener. `false` when that didn't work or the
-/// address isn't a web address.
+/// address may not be opened (see [`may_open`]).
 fn open_browser(url: &str) -> bool {
-    if !is_web_url(url) {
+    if !may_open(url) {
         return false;
     }
     let opener = if cfg!(target_os = "macos") {
@@ -596,6 +608,17 @@ mod tests {
         assert!(!is_web_url("javascript:alert(1)"));
         assert!(!is_web_url("httpx://example.com"));
         assert!(!open_browser("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn http_is_opened_only_for_loopback_hosts() {
+        assert!(may_open("https://example.com/auth"));
+        assert!(may_open("http://127.0.0.1:5/auth"));
+        assert!(may_open("http://localhost:5/auth"));
+        assert!(!may_open("http://example.com/auth"));
+        assert!(!may_open("http://localhost.evil.com/auth"));
+        assert!(!may_open("file:///etc/passwd"));
+        assert!(!open_browser("http://example.com/auth"));
     }
 
     #[test]
