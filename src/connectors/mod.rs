@@ -2,8 +2,10 @@
 //!
 //! Connectors: what the sandbox can reach, one named object per source.
 
+pub mod base;
 pub mod types;
 
+pub use base::{CodemodeConnector, ConnectorTool, ConnectorTools};
 pub use types::{
     ConnectorDescription, DescribeKind, DescribeOutput, ExecutionEndStatus, PassEndStatus, Replay,
     SearchKind, SearchOutput, SearchResult, ToolAnnotations, ToolExecuteContext,

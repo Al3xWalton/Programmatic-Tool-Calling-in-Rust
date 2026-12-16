@@ -21,8 +21,9 @@ pub mod truncate;
 pub mod utils;
 
 pub use connectors::{
-    ConnectorDescription, DescribeOutput, ExecutionEndStatus, PassEndStatus, SearchOutput,
-    SearchResult, ToolAnnotations, ToolExecuteContext,
+    CodemodeConnector, ConnectorDescription, ConnectorTool, ConnectorTools, DescribeOutput,
+    ExecutionEndStatus, PassEndStatus, SearchOutput, SearchResult, ToolAnnotations,
+    ToolExecuteContext,
 };
 pub use executor::{QuickJsExecutor, QuickJsExecutorOptions, ToolDispatcher, ToolProvider};
 pub use executor_types::{
