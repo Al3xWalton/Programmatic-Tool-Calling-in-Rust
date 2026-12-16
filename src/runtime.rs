@@ -539,6 +539,225 @@ impl CodemodeRuntime {
         get(&conn, id)
     }
 
+    /// Decide what to do with the next tool call or step. The host allocates and
+    /// passes `seq` (not an in-memory cursor), so this is safe across hibernation
+    /// and concurrent executions.
+    ///
+    /// If the execution is no longer "running" (already paused/terminal), every
+    /// call gets a pause decision and nothing is recorded — so model code that
+    /// swallows the pause sentinel can't drive further side effects.
+    ///
+    /// Replay: a log entry at `seq` must match connector + method + args
+    /// (divergence is a hard error). Applied → replay its result (ephemeral
+    /// entries re-execute instead). Pending → it was just approved, execute it.
+    /// Executing (crashed mid-call) / reverted → treat as a fresh call.
+    ///
+    /// New call: step or read → execute (logged "executing" until recordResult).
+    /// Approval-required → record pending, pause.
+    // Rust port: `ephemeral = false` is a plain `bool`. The whole method runs
+    // in one transaction, so the status check and the writes after it are
+    // atomic (a racing `reject` sees "executing"); see `begin`. An "error"
+    // entry falls through to the fresh-call path with "reverted", as in the
+    // code (the doc names only "reverted").
+    #[allow(clippy::too_many_arguments)]
+    pub async fn decide(
+        &self,
+        execution_id: &str,
+        seq: i64,
+        connector: &str,
+        method: &str,
+        args: Option<&Value>,
+        requires_approval: bool,
+        ephemeral: bool,
+    ) -> Result<ToolDecision, String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let decision = (|| -> Result<ToolDecision, String> {
+            let row = require_row(&tx, execution_id)?;
+
+            // Once a run has paused (awaiting approval) or terminated (divergence,
+            // rejection), refuse to make any further progress: every subsequent
+            // call/step gets a pause decision and nothing new is recorded. The pause
+            // sentinel is a throwable Error, so model code *could* catch it and keep
+            // going — this guard makes that harmless (no further side effects, no log
+            // growth past the pause) rather than relying on the throw escaping.
+            if row.status != "running" {
+                return Ok(ToolDecision::Pause { seq });
+            }
+
+            let existing = log_row(&tx, execution_id, seq)?
+                .map(row_to_entry)
+                .transpose()?;
+
+            if let Some(existing) = existing {
+                if existing.connector != connector || existing.method != method {
+                    return diverge(
+                        &tx,
+                        execution_id,
+                        seq,
+                        &format!(
+                            "expected {}.{}, got {connector}.{method}. Code must be \
+                             deterministic up to tool calls and steps. Wrap \
+                             nondeterministic work in codemode.step(name, fn).",
+                            existing.connector, existing.method
+                        ),
+                    );
+                }
+                let before = stable_stringify(existing.args.as_ref());
+                let after = stable_stringify(args);
+                if let (Some(before), Some(after)) = (&before, &after)
+                    && before != after
+                {
+                    return diverge(
+                        &tx,
+                        execution_id,
+                        seq,
+                        &format!(
+                            "{connector}.{method} was called with different arguments \
+                             than the recorded run. Arguments must be deterministic \
+                             across replays. Wrap nondeterministic inputs in \
+                             codemode.step(name, fn)."
+                        ),
+                    );
+                }
+                match existing.state {
+                    ToolLogEntryState::Applied => {
+                        // Ephemeral entries store no result — they re-execute on replay.
+                        // Result divergence is harmless (divergence detection compares
+                        // connector/method/args only), but the value may legitimately have
+                        // changed underneath (e.g. a file edited between pause and resume).
+                        if existing.ephemeral == Some(true) {
+                            return Ok(ToolDecision::Execute { seq });
+                        }
+                        return Ok(ToolDecision::Replay {
+                            result: existing.result,
+                        });
+                    }
+                    ToolLogEntryState::Pending => {
+                        // Approved since the last run. Transition pending → executing and
+                        // persist BEFORE returning, so a concurrent reject() (e.g. a second UI
+                        // tab) sees "executing" and no-ops instead of reverting an action that
+                        // is already running on the host. Without this write the entry would
+                        // stay "pending" for the whole execution window — symmetric with the
+                        // fresh-call path below.
+                        set_entry_state(&tx, execution_id, seq, ToolLogEntryState::Executing)?;
+                        touch(&tx, execution_id)?;
+                        return Ok(ToolDecision::Execute { seq });
+                    }
+                    ToolLogEntryState::Executing => {
+                        // Decided to run on a previous pass but crashed before recordResult
+                        // landed — re-execute. Do NOT re-pause even for an approval action: it
+                        // was already approved when it first reached "executing".
+                        return Ok(ToolDecision::Execute { seq });
+                    }
+                    // "reverted" — fall through and re-execute as a fresh call.
+                    // Rust port: "error" falls through too, as in the TypeScript.
+                    ToolLogEntryState::Reverted | ToolLogEntryState::Error => {}
+                }
+            }
+
+            // Fresh call (or a "reverted" entry being re-run as a fresh call).
+            let stored_args = match to_stored(&format!("Arguments to {connector}.{method}"), args) {
+                Ok(stored) => stored,
+                // Args that can't live in the durable log (too large / unserializable)
+                // are a terminal failure with a model-actionable message — recording an
+                // approximation would corrupt replay.
+                Err(message) => return fail_entry(&tx, execution_id, seq, &message),
+            };
+
+            let state = if requires_approval {
+                "pending"
+            } else {
+                "executing"
+            };
+            // "REPLACE" covers the reverted-entry re-run; a plain fresh call inserts.
+            tx.execute(
+                "INSERT OR REPLACE INTO cm_log
+        (execution_id, seq, connector, method, args, result,
+         requires_approval, ephemeral, state)
+        VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                params![
+                    execution_id,
+                    seq,
+                    connector,
+                    method,
+                    stored_args,
+                    i64::from(requires_approval),
+                    i64::from(ephemeral),
+                    state
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+
+            if requires_approval {
+                tx.execute(
+                    "UPDATE cm_executions SET status = 'paused', updated_at = ? WHERE id = ?",
+                    params![now_ms(), execution_id],
+                )
+                .map_err(|err| err.to_string())?;
+                return Ok(ToolDecision::Pause { seq });
+            }
+            touch(&tx, execution_id)?;
+            Ok(ToolDecision::Execute { seq })
+        })()?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(decision)
+    }
+
+    /// Record the real result of an executed call or step. Ephemeral entries are
+    /// marked applied but their result is never stored (they re-execute on
+    /// replay).
+    ///
+    /// A non-ephemeral result that is too large / unserializable cannot live in
+    /// the durable log (truncating it would corrupt replay), so the execution is
+    /// marked failed with a model-actionable error — recorded on the execution
+    /// rather than thrown, because a rejection across the facet RPC boundary
+    /// would surface as an unhandled rejection on the host. The entry stays
+    /// "executing" (its side effects already happened) and the run can make no
+    /// further progress.
+    // Rust port: the code marks the entry "error" through `fail_entry`, not
+    // "executing" as this doc says; the code is what is ported. The method
+    // runs in one transaction (see `begin`).
+    pub async fn record_result(
+        &self,
+        execution_id: &str,
+        seq: i64,
+        result: Option<&Value>,
+    ) -> Result<(), String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let row = log_row(&tx, execution_id, seq)?
+            .ok_or_else(|| format!("No log entry at step {seq}"))?;
+        let stored = if row.ephemeral == 1 {
+            Ok(None)
+        } else {
+            to_stored(
+                &format!("The result of {}.{}", row.connector, row.method),
+                result,
+            )
+        };
+        match stored {
+            Err(message) => {
+                fail_entry(&tx, execution_id, seq, &message)?;
+            }
+            Ok(stored) => {
+                tx.execute(
+                    "UPDATE cm_log SET result = ?, state = 'applied'
+        WHERE execution_id = ? AND seq = ?",
+                    params![stored, execution_id, seq],
+                )
+                .map_err(|err| err.to_string())?;
+                touch(&tx, execution_id)?;
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     /// Mark the run completed with a final result. Replay never needs the final
     /// result (a resume re-derives it), so an oversized/unserializable result is
     /// replaced with a placeholder note in the audit trail rather than failing a
@@ -673,6 +892,60 @@ fn random_uuid(conn: &Connection) -> Result<String, String> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Internal
+// ---------------------------------------------------------------------------
+
+/// Record a replay divergence (or another in-run failure) as a terminal
+/// failure on the execution and tell the host to abort the sandbox. The host
+/// reads the failure from the execution record, so the message never travels
+/// back through the sandbox's error channel (which would flag it as an
+/// unhandled remote rejection).
+fn diverge(
+    conn: &Connection,
+    execution_id: &str,
+    seq: i64,
+    detail: &str,
+) -> Result<ToolDecision, String> {
+    fail_entry(
+        conn,
+        execution_id,
+        seq,
+        &format!("Codemode replay divergence at step {seq}: {detail}"),
+    )
+}
+
+// Rust port: the TypeScript's `#fail`, named `fail_entry` so it doesn't read
+// as the public `fail`, which marks a whole run errored from the host.
+fn fail_entry(
+    conn: &Connection,
+    execution_id: &str,
+    seq: i64,
+    error: &str,
+) -> Result<ToolDecision, String> {
+    // Mark the triggering log entry too (when one exists): an entry left
+    // "executing"/"pending" under an errored execution misreads as a crash
+    // window in the audit trail. Side effects may already have run, which is
+    // exactly what the "error" state records.
+    conn.execute(
+        "UPDATE cm_log SET state = 'error'
+        WHERE execution_id = ? AND seq = ? AND state IN ('executing', 'pending')",
+        params![execution_id, seq],
+    )
+    .map_err(|err| err.to_string())?;
+    conn.execute(
+        "UPDATE cm_executions SET status = 'error', error = ?, updated_at = ?
+        WHERE id = ?",
+        params![
+            utf16_prefix(error, MAX_DURABLE_VALUE_BYTES),
+            now_ms(),
+            execution_id
+        ],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(ToolDecision::Pause { seq })
+}
+
 fn prune_terminal(conn: &Connection, keep: i64, protect_id: Option<&str>) -> Result<usize, String> {
     let mut stmt = conn
         .prepare(
@@ -747,6 +1020,40 @@ fn execution_row(conn: &Connection, id: &str) -> Result<Option<ExecutionRow>, St
 
 fn require_row(conn: &Connection, id: &str) -> Result<ExecutionRow, String> {
     execution_row(conn, id)?.ok_or_else(|| format!("No execution \"{id}\""))
+}
+
+fn log_row(conn: &Connection, execution_id: &str, seq: i64) -> Result<Option<LogRow>, String> {
+    conn.query_row(
+        "SELECT * FROM cm_log WHERE execution_id = ? AND seq = ?",
+        params![execution_id, seq],
+        LogRow::from_row,
+    )
+    .optional()
+    .map_err(|err| err.to_string())
+}
+
+fn set_entry_state(
+    conn: &Connection,
+    execution_id: &str,
+    seq: i64,
+    state: ToolLogEntryState,
+) -> Result<(), String> {
+    let state = serde_json::to_value(state).map_err(|err| err.to_string())?;
+    conn.execute(
+        "UPDATE cm_log SET state = ? WHERE execution_id = ? AND seq = ?",
+        params![state.as_str().unwrap_or_default(), execution_id, seq],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn touch(conn: &Connection, execution_id: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE cm_executions SET updated_at = ? WHERE id = ?",
+        params![now_ms(), execution_id],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 fn assemble(conn: &Connection, row: ExecutionRow) -> Result<ExecutionState, String> {
@@ -1436,6 +1743,387 @@ mod tests {
                     ephemeral: Some(true),
                     state: ToolLogEntryState::Applied,
                 })
+            );
+        }
+    }
+
+    mod decide_and_record {
+        use super::*;
+        use crate::codec::{BinaryKind, encode_bigint, encode_codemode_value};
+
+        async fn started() -> (CodemodeRuntime, String) {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            let id = rt.begin("code", None).await.unwrap();
+            (rt, id)
+        }
+
+        fn set_status(rt: &CodemodeRuntime, id: &str, status: &str) {
+            rt.lock()
+                .execute(
+                    "UPDATE cm_executions SET status = ? WHERE id = ?",
+                    params![status, id],
+                )
+                .unwrap();
+        }
+
+        fn set_state(rt: &CodemodeRuntime, id: &str, seq: i64, state: &str) {
+            rt.lock()
+                .execute(
+                    "UPDATE cm_log SET state = ? WHERE execution_id = ? AND seq = ?",
+                    params![state, id, seq],
+                )
+                .unwrap();
+        }
+
+        async fn entry(rt: &CodemodeRuntime, id: &str, seq: usize) -> ToolLogEntry {
+            let state = rt.get_execution(id).await.unwrap().unwrap();
+            state.log[seq].clone().unwrap()
+        }
+
+        fn log_count(rt: &CodemodeRuntime) -> i64 {
+            rt.lock()
+                .query_row("SELECT COUNT(*) FROM cm_log", [], |row| row.get(0))
+                .unwrap()
+        }
+
+        async fn run_status(rt: &CodemodeRuntime, id: &str) -> ExecutionState {
+            rt.get_execution(id).await.unwrap().unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_fresh_read_executes_and_record_result_applies_it() {
+            let (rt, id) = started().await;
+            let args = json!({"p": 1});
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", Some(&args), false, false).await,
+                Ok(ToolDecision::Execute { seq: 0 })
+            );
+            let e = entry(&rt, &id, 0).await;
+            assert_eq!(e.state, ToolLogEntryState::Executing);
+            assert_eq!(e.args, Some(args));
+            assert_eq!(e.result, None);
+            assert!(!e.requires_approval);
+            rt.record_result(&id, 0, Some(&json!({"r": true})))
+                .await
+                .unwrap();
+            let e = entry(&rt, &id, 0).await;
+            assert_eq!(e.state, ToolLogEntryState::Applied);
+            assert_eq!(e.result, Some(json!({"r": true})));
+            assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Running);
+        }
+
+        #[tokio::test]
+        async fn a_replay_returns_the_recorded_result() {
+            let (rt, id) = started().await;
+            for (seq, result) in [
+                (0, Some(json!({"r": 1}))),
+                (1, Some(Value::Null)),
+                (2, None),
+            ] {
+                rt.decide(&id, seq, "c", "m", None, false, false)
+                    .await
+                    .unwrap();
+                rt.record_result(&id, seq, result.as_ref()).await.unwrap();
+            }
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, false, false).await,
+                Ok(ToolDecision::Replay {
+                    result: Some(json!({"r": 1}))
+                })
+            );
+            assert_eq!(
+                rt.decide(&id, 1, "c", "m", None, false, false).await,
+                Ok(ToolDecision::Replay {
+                    result: Some(Value::Null)
+                })
+            );
+            let none = rt
+                .decide(&id, 2, "c", "m", None, false, false)
+                .await
+                .unwrap();
+            assert_eq!(none, ToolDecision::Replay { result: None });
+            assert_eq!(
+                serde_json::to_string(&none).unwrap(),
+                r#"{"kind":"replay"}"#
+            );
+        }
+
+        #[tokio::test]
+        async fn an_ephemeral_entry_re_executes_and_stores_no_result() {
+            let (rt, id) = started().await;
+            rt.decide(&id, 0, "c", "m", None, false, true)
+                .await
+                .unwrap();
+            rt.record_result(&id, 0, Some(&json!("big"))).await.unwrap();
+            let e = entry(&rt, &id, 0).await;
+            assert_eq!(e.state, ToolLogEntryState::Applied);
+            assert_eq!(e.ephemeral, Some(true));
+            assert_eq!(e.result, None);
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, false, true).await,
+                Ok(ToolDecision::Execute { seq: 0 })
+            );
+        }
+
+        #[tokio::test]
+        async fn an_approval_call_pauses_and_executes_once_the_run_resumes() {
+            let (rt, id) = started().await;
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, true, false).await,
+                Ok(ToolDecision::Pause { seq: 0 })
+            );
+            assert_eq!(entry(&rt, &id, 0).await.state, ToolLogEntryState::Pending);
+            assert!(entry(&rt, &id, 0).await.requires_approval);
+            assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Paused);
+            // Paused: every further call pauses and writes nothing.
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, true, false).await,
+                Ok(ToolDecision::Pause { seq: 0 })
+            );
+            assert_eq!(
+                rt.decide(&id, 1, "c", "n", None, false, false).await,
+                Ok(ToolDecision::Pause { seq: 1 })
+            );
+            assert_eq!(log_count(&rt), 1);
+            assert_eq!(entry(&rt, &id, 0).await.state, ToolLogEntryState::Pending);
+            // Standing in for `resume`.
+            set_status(&rt, &id, "running");
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, true, false).await,
+                Ok(ToolDecision::Execute { seq: 0 })
+            );
+            assert_eq!(entry(&rt, &id, 0).await.state, ToolLogEntryState::Executing);
+        }
+
+        #[tokio::test]
+        async fn a_run_that_is_not_running_pauses_and_records_nothing() {
+            for status in ["completed", "error"] {
+                let (rt, id) = started().await;
+                set_status(&rt, &id, status);
+                assert_eq!(
+                    rt.decide(&id, 0, "c", "m", None, false, false).await,
+                    Ok(ToolDecision::Pause { seq: 0 })
+                );
+                assert_eq!(log_count(&rt), 0, "{status}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_connector_or_method_divergence_fails_the_run() {
+            for (connector, method, expected) in [("d", "m", "d.m"), ("c", "n", "c.n")] {
+                let (rt, id) = started().await;
+                rt.decide(&id, 4, "c", "m", None, false, false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    rt.decide(&id, 4, connector, method, None, false, false)
+                        .await,
+                    Ok(ToolDecision::Pause { seq: 4 })
+                );
+                let state = run_status(&rt, &id).await;
+                assert_eq!(state.status, ExecutionStatus::Error);
+                assert_eq!(
+                    state.error.unwrap(),
+                    format!(
+                        "Codemode replay divergence at step 4: expected c.m, got {expected}. \
+                         Code must be deterministic up to tool calls and steps. Wrap \
+                         nondeterministic work in codemode.step(name, fn)."
+                    )
+                );
+                assert_eq!(entry(&rt, &id, 4).await.state, ToolLogEntryState::Error);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_args_divergence_fails_the_run() {
+            let (rt, id) = started().await;
+            rt.decide(&id, 0, "c", "m", Some(&json!({"a": 1})), false, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", Some(&json!({"a": 2})), false, false)
+                    .await,
+                Ok(ToolDecision::Pause { seq: 0 })
+            );
+            let state = run_status(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Error);
+            assert_eq!(
+                state.error.unwrap(),
+                "Codemode replay divergence at step 0: c.m was called with different \
+                 arguments than the recorded run. Arguments must be deterministic across \
+                 replays. Wrap nondeterministic inputs in codemode.step(name, fn)."
+            );
+            assert_eq!(entry(&rt, &id, 0).await.state, ToolLogEntryState::Error);
+        }
+
+        #[tokio::test]
+        async fn none_args_on_either_side_skip_the_args_check() {
+            let (rt, id) = started().await;
+            rt.decide(&id, 0, "c", "m", Some(&json!({"a": 1})), false, false)
+                .await
+                .unwrap();
+            rt.record_result(&id, 0, Some(&json!(1))).await.unwrap();
+            rt.decide(&id, 1, "c", "m", None, false, false)
+                .await
+                .unwrap();
+            rt.record_result(&id, 1, Some(&json!(2))).await.unwrap();
+            assert!(matches!(
+                rt.decide(&id, 0, "c", "m", None, false, false).await,
+                Ok(ToolDecision::Replay { .. })
+            ));
+            assert!(matches!(
+                rt.decide(&id, 1, "c", "m", Some(&json!({"z": 1})), false, false)
+                    .await,
+                Ok(ToolDecision::Replay { .. })
+            ));
+            assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Running);
+        }
+
+        #[tokio::test]
+        async fn a_key_order_difference_in_args_is_not_a_divergence() {
+            let (rt, id) = started().await;
+            rt.decide(
+                &id,
+                0,
+                "c",
+                "m",
+                Some(&json!({"a": 1, "b": {"x": 1, "y": 2}})),
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            rt.record_result(&id, 0, None).await.unwrap();
+            assert!(matches!(
+                rt.decide(
+                    &id,
+                    0,
+                    "c",
+                    "m",
+                    Some(&json!({"b": {"y": 2, "x": 1}, "a": 1})),
+                    false,
+                    false
+                )
+                .await,
+                Ok(ToolDecision::Replay { .. })
+            ));
+        }
+
+        #[tokio::test]
+        async fn binary_and_bigint_args_survive_the_storage_round_trip() {
+            let (rt, id) = started().await;
+            let args = json!({
+                "bytes": encode_codemode_value(BinaryKind::Uint8Array, &[1, 2, 255]),
+                "big": encode_bigint("123456789012345678901234567890"),
+            });
+            rt.decide(&id, 0, "c", "m", Some(&args), false, false)
+                .await
+                .unwrap();
+            assert_eq!(entry(&rt, &id, 0).await.args, Some(args.clone()));
+            rt.record_result(&id, 0, Some(&args)).await.unwrap();
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", Some(&args), false, false).await,
+                Ok(ToolDecision::Replay { result: Some(args) })
+            );
+            assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Running);
+        }
+
+        #[tokio::test]
+        async fn an_executing_entry_re_executes() {
+            let (rt, id) = started().await;
+            rt.decide(&id, 0, "c", "m", None, false, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", None, false, false).await,
+                Ok(ToolDecision::Execute { seq: 0 })
+            );
+            // Even an approval call that crashed after being approved.
+            rt.decide(&id, 1, "c", "n", None, true, false)
+                .await
+                .unwrap();
+            set_status(&rt, &id, "running");
+            set_state(&rt, &id, 1, "executing");
+            assert_eq!(
+                rt.decide(&id, 1, "c", "n", None, true, false).await,
+                Ok(ToolDecision::Execute { seq: 1 })
+            );
+            assert_eq!(run_status(&rt, &id).await.status, ExecutionStatus::Running);
+        }
+
+        #[tokio::test]
+        async fn reverted_and_error_entries_are_re_run_as_fresh_calls() {
+            for state in ["reverted", "error"] {
+                let (rt, id) = started().await;
+                rt.decide(&id, 0, "c", "m", Some(&json!(1)), false, false)
+                    .await
+                    .unwrap();
+                rt.record_result(&id, 0, Some(&json!("old"))).await.unwrap();
+                set_state(&rt, &id, 0, state);
+                assert_eq!(
+                    rt.decide(&id, 0, "c", "m", Some(&json!(1)), false, false)
+                        .await,
+                    Ok(ToolDecision::Execute { seq: 0 }),
+                    "{state}"
+                );
+                let e = entry(&rt, &id, 0).await;
+                assert_eq!(e.state, ToolLogEntryState::Executing);
+                assert_eq!(e.result, None);
+                assert_eq!(log_count(&rt), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn oversized_args_fail_the_run() {
+            let (rt, id) = started().await;
+            let args = Value::String("a".repeat(1_000_001));
+            assert_eq!(
+                rt.decide(&id, 0, "c", "m", Some(&args), false, false).await,
+                Ok(ToolDecision::Pause { seq: 0 })
+            );
+            let state = run_status(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Error);
+            assert_eq!(
+                state.error.unwrap(),
+                too_large_message("Arguments to c.m", 1_000_003)
+            );
+            assert_eq!(log_count(&rt), 0);
+        }
+
+        #[tokio::test]
+        async fn an_oversized_result_fails_the_run_but_returns_ok() {
+            let (rt, id) = started().await;
+            rt.decide(&id, 0, "c", "m", None, false, false)
+                .await
+                .unwrap();
+            let big = Value::String("a".repeat(1_000_001));
+            assert_eq!(rt.record_result(&id, 0, Some(&big)).await, Ok(()));
+            let state = run_status(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Error);
+            assert_eq!(
+                state.error.unwrap(),
+                too_large_message("The result of c.m", 1_000_003)
+            );
+            let e = state.log[0].clone().unwrap();
+            assert_eq!(e.state, ToolLogEntryState::Error);
+            assert_eq!(e.result, None);
+        }
+
+        #[tokio::test]
+        async fn record_result_on_a_missing_seq_is_an_error() {
+            let (rt, id) = started().await;
+            assert_eq!(
+                rt.record_result(&id, 3, None).await,
+                Err("No log entry at step 3".to_string())
+            );
+        }
+
+        #[tokio::test]
+        async fn decide_on_a_missing_execution_is_an_error() {
+            let rt = CodemodeRuntime::open_in_memory().unwrap();
+            assert_eq!(
+                rt.decide("x", 0, "c", "m", None, false, false).await,
+                Err("No execution \"x\"".to_string())
             );
         }
     }
