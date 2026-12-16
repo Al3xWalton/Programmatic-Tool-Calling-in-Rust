@@ -411,6 +411,28 @@ pub fn encode_uri_component(s: &str) -> String {
     out
 }
 
+/// `s.length`: the length of a string in UTF-16 code units.
+pub fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// `s.slice(0, max_units)`: the longest prefix within `max_units` UTF-16 code
+/// units.
+// Rust port: a Rust string can't hold half a surrogate pair, so whole
+// characters are kept while their UTF-16 length stays within `max_units`; a
+// pair that straddles the cut is dropped, where JavaScript would keep its
+// first half.
+pub fn utf16_prefix(s: &str, max_units: usize) -> &str {
+    let mut units = 0;
+    for (index, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max_units {
+            return &s[..index];
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +769,48 @@ mod tests {
             assert_eq!(encode_uri_component("!'()*"), "!'()*");
             assert_eq!(encode_uri_component("a-b_c.d~e9Z"), "a-b_c.d~e9Z");
             assert_eq!(encode_uri_component(""), "");
+        }
+    }
+
+    mod utf16 {
+        use super::*;
+
+        #[test]
+        fn len_counts_utf16_units() {
+            assert_eq!(utf16_len(""), 0);
+            assert_eq!(utf16_len("abc"), 3);
+            assert_eq!(utf16_len("é"), 1);
+            assert_eq!(utf16_len("😀"), 2);
+            assert_eq!(utf16_len("a😀b"), 4);
+        }
+
+        #[test]
+        fn prefix_of_ascii() {
+            assert_eq!(utf16_prefix("hello", 3), "hel");
+        }
+
+        #[test]
+        fn prefix_that_fits_exactly_is_the_whole_string() {
+            assert_eq!(utf16_prefix("hello", 5), "hello");
+            assert_eq!(utf16_prefix("a😀b", 4), "a😀b");
+        }
+
+        #[test]
+        fn prefix_cut_through_a_non_bmp_character_drops_it() {
+            assert_eq!(utf16_prefix("a😀b", 2), "a");
+            assert_eq!(utf16_prefix("a😀b", 3), "a😀");
+        }
+
+        #[test]
+        fn prefix_of_zero_is_empty() {
+            assert_eq!(utf16_prefix("hello", 0), "");
+            assert_eq!(utf16_prefix("😀", 0), "");
+        }
+
+        #[test]
+        fn prefix_past_the_end_is_the_whole_string() {
+            assert_eq!(utf16_prefix("hi", 100), "hi");
+            assert_eq!(utf16_prefix("", 5), "");
         }
     }
 }
