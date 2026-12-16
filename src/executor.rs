@@ -187,9 +187,12 @@ impl ExecutionGate {
         // running whatever the gate answers. Here the work is spawned on the
         // tokio runtime, so it runs to completion even after `run` has
         // returned `late()`. Like `Promise.resolve().then(work)`, it starts
-        // even when the gate is already closed. Dropping the join handle
-        // detaches the task: a work that loses the race and fails later
-        // (returns an `Err`) is dropped without being reported anywhere.
+        // even when the gate is already closed. `work` only hands over the
+        // future the caller already built: the host function itself was
+        // invoked synchronously by the caller, in JavaScript call order.
+        // Dropping the join handle detaches the task: a work that loses the
+        // race and fails later (returns an `Err`) is dropped without being
+        // reported anywhere.
         let pending = tokio::spawn(async move { work().await });
         if *self.closed.borrow() {
             return late();
@@ -233,11 +236,15 @@ impl ConnectorTarget for GatedConnectorBinding {
         method: String,
         args: Option<Value>,
     ) -> BoxFuture<'static, Result<Value, String>> {
-        let binding = Arc::clone(&self.binding);
+        // Rust port: the inner `call_tool` is invoked here, synchronously, not
+        // inside the async block: Workers RPC runs the host function's
+        // synchronous prefix in JavaScript call order, and the durable
+        // runtime's replay numbering depends on that order.
+        let call = self.binding.call_tool(method, args);
         let gate = Arc::clone(&self.gate);
         Box::pin(async move {
             gate.run(
-                move || binding.call_tool(method, args),
+                move || call,
                 || {
                     // A value, not an error: it is the control marker.
                     Ok(json!({
@@ -265,31 +272,47 @@ impl ToolDispatcher {
         ToolDispatcher { fns }
     }
 
-    pub async fn call(&self, name: &str, args_json: Option<&str>) -> String {
-        let Some(f) = self.fns.get(name) else {
-            return stringify_for_codemode(
-                &json!({ "error": format!("Tool \"{name}\" not found") }),
-            );
-        };
+    // Rust port: a plain `fn` returning a future, so the lookup, the argument
+    // parse and the call to the tool function (its synchronous body, up to
+    // the first `await`) all happen when `call` is invoked, in JavaScript call
+    // order, as over Workers RPC. Only the awaiting of the tool's future is
+    // deferred.
+    pub fn call(
+        &self,
+        name: &str,
+        args_json: Option<&str>,
+    ) -> impl std::future::Future<Output = String> + Send + 'static + use<> {
         // Rust port: the TypeScript's `try` also covers the parse, so a parse
         // failure is returned as `{ error }`. An empty string counts as absent
         // (`argsJson ? ... : []`). A tool with nothing to return gives `null`
-        // where JavaScript's `undefined` would drop the `result` key.
-        let outcome = async {
-            let args = match args_json {
-                Some(json) if !json.is_empty() => parse_for_codemode(json)?,
-                _ => Value::Array(vec![]),
+        // where JavaScript's `undefined` would drop the `result` key. A tool
+        // that is not found is `{ error }` too, so it is carried as an `Err`.
+        let started: Result<BoxFuture<'static, Result<Value, String>>, String> =
+            match self.fns.get(name) {
+                None => Err(format!("Tool \"{name}\" not found")),
+                Some(f) => {
+                    let parsed = match args_json {
+                        Some(json) if !json.is_empty() => parse_for_codemode(json),
+                        _ => Ok(Value::Array(vec![])),
+                    };
+                    parsed.map(|args| {
+                        let args = match args {
+                            Value::Array(items) => items,
+                            other => vec![other],
+                        };
+                        f(args)
+                    })
+                }
             };
-            let args = match args {
-                Value::Array(items) => items,
-                other => vec![other],
+        async move {
+            let outcome = match started {
+                Ok(pending) => pending.await,
+                Err(error) => Err(error),
             };
-            f(args).await
-        }
-        .await;
-        match outcome {
-            Ok(result) => stringify_for_codemode(&json!({ "result": result })),
-            Err(error) => stringify_for_codemode(&json!({ "error": error })),
+            match outcome {
+                Ok(result) => stringify_for_codemode(&json!({ "result": result })),
+                Err(error) => stringify_for_codemode(&json!({ "error": error })),
+            }
         }
     }
 }
@@ -774,10 +797,13 @@ impl QuickJsExecutor {
                     let gate = Arc::clone(&gate);
                     let f = Arc::clone(f);
                     tool_fn(move |args| {
+                        // Rust port: `f` is invoked here, synchronously, so
+                        // its synchronous body runs in JavaScript call order
+                        // (see `ToolDispatcher::call`).
+                        let call = f(args);
                         let gate = Arc::clone(&gate);
-                        let f = Arc::clone(&f);
                         async move {
-                            gate.run(move || f(args), || Err(LATE_CALL_MESSAGE.to_string()))
+                            gate.run(move || call, || Err(LATE_CALL_MESSAGE.to_string()))
                                 .await
                         }
                     })
@@ -971,14 +997,17 @@ async fn evaluate_in<'js>(
             ctx.clone(),
             Async(
                 move |thrower: Ctx<'js>, tool_name: String, args_json: Opt<String>| {
-                    let dispatcher = Arc::clone(&dispatcher);
                     let handle = handle.clone();
+                    // Rust port: the call is made here, in the closure's
+                    // synchronous prefix, which rquickjs runs when
+                    // JavaScript calls the function. The tool function's
+                    // synchronous body therefore starts in JavaScript call
+                    // order, as it does over Workers RPC; the durable
+                    // runtime numbers calls by that order. Only the future
+                    // is spawned.
+                    let pending = dispatcher.call(&tool_name, args_json.0.as_deref());
                     async move {
-                        let joined = handle
-                            .spawn(async move {
-                                dispatcher.call(&tool_name, args_json.0.as_deref()).await
-                            })
-                            .await;
+                        let joined = handle.spawn(pending).await;
                         joined.map_err(|err| {
                             Exception::throw_message(
                                 &thrower,
@@ -1023,11 +1052,18 @@ async fn evaluate_in<'js>(
                                     .map_err(|err| err.to_string()),
                             }),
                     };
+                    // Rust port: as for the dispatchers above, the binding is
+                    // called here, synchronously, so the connector's
+                    // synchronous body starts in JavaScript call order (what
+                    // replay numbering in the durable runtime depends on,
+                    // and what Workers RPC gives). Only the future is
+                    // spawned.
+                    let pending = args_json.map(|args| binding.call_tool(method, args));
                     async move {
-                        let args = args_json
+                        let pending = pending
                             .map_err(|message| Exception::throw_message(&thrower, &message))?;
                         let answer = handle
-                            .spawn(binding.call_tool(method, args))
+                            .spawn(pending)
                             .await
                             .map_err(|err| {
                                 Exception::throw_message(
@@ -2772,6 +2808,108 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert_eq!(Arc::strong_count(&token), 1);
+        }
+
+        // The host side of each call must start in JavaScript call order, as
+        // it does over Workers RPC: the durable runtime numbers calls by it.
+        // These tests record from the *synchronous* body of the tool or
+        // connector (before any `async` block), on a multi-thread runtime.
+
+        const ORDER_RUNS: usize = 50;
+        const ORDER_CALLS: usize = 30;
+
+        fn recording_tool(seen: &Arc<Mutex<Vec<i64>>>) -> ToolFn {
+            let seen = Arc::clone(seen);
+            Arc::new(move |args: Vec<Value>| {
+                seen.lock()
+                    .unwrap()
+                    .push(args[0].as_i64().expect("an integer"));
+                Box::pin(async { Ok(Value::Null) })
+            })
+        }
+
+        struct RecordingConnector {
+            seen: Arc<Mutex<Vec<i64>>>,
+        }
+
+        impl ConnectorTarget for RecordingConnector {
+            fn call_tool(
+                &self,
+                _method: String,
+                args: Option<Value>,
+            ) -> BoxFuture<'static, Result<Value, String>> {
+                let value = args.and_then(|v| v.as_i64()).expect("an integer");
+                self.seen.lock().unwrap().push(value);
+                Box::pin(async { Ok(Value::Null) })
+            }
+        }
+
+        fn connector_options(seen: &Arc<Mutex<Vec<i64>>>) -> Option<ExecuteOptions> {
+            Some(ExecuteOptions {
+                connectors: vec![ConnectorBinding {
+                    name: "conn".to_string(),
+                    binding: Arc::new(RecordingConnector {
+                        seen: Arc::clone(seen),
+                    }),
+                }],
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn tool_calls_in_a_promise_all_start_in_call_order() {
+            let expected: Vec<i64> = (0..ORDER_CALLS as i64).collect();
+            for run in 0..ORDER_RUNS {
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let result = executor()
+                    .execute(
+                        &format!(
+                            "async () => {{ await Promise.all(Array.from({{ length: {ORDER_CALLS} }}, (_, i) => codemode.rec(i))); return 1; }}"
+                        ),
+                        vec![codemode_provider(vec![("rec", recording_tool(&seen))])],
+                        None,
+                    )
+                    .await;
+                assert_eq!(result.error, None);
+                assert_eq!(*seen.lock().unwrap(), expected, "run {run}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn connector_calls_in_a_promise_all_start_in_call_order() {
+            let expected: Vec<i64> = (0..ORDER_CALLS as i64).collect();
+            for run in 0..ORDER_RUNS {
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let result = executor()
+                    .execute(
+                        &format!(
+                            "async () => {{ await Promise.all(Array.from({{ length: {ORDER_CALLS} }}, (_, i) => conn.rec(i))); return 1; }}"
+                        ),
+                        vec![codemode_provider(vec![])],
+                        connector_options(&seen),
+                    )
+                    .await;
+                assert_eq!(result.error, None);
+                assert_eq!(*seen.lock().unwrap(), expected, "run {run}");
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn mixed_tool_and_connector_calls_start_in_call_order() {
+            let expected: Vec<i64> = (0..ORDER_CALLS as i64).collect();
+            for run in 0..ORDER_RUNS {
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let result = executor()
+                    .execute(
+                        &format!(
+                            "async () => {{ await Promise.all(Array.from({{ length: {ORDER_CALLS} }}, (_, i) => i % 2 ? conn.rec(i) : codemode.rec(i))); return 1; }}"
+                        ),
+                        vec![codemode_provider(vec![("rec", recording_tool(&seen))])],
+                        connector_options(&seen),
+                    )
+                    .await;
+                assert_eq!(result.error, None);
+                assert_eq!(*seen.lock().unwrap(), expected, "run {run}");
+            }
         }
     }
 }

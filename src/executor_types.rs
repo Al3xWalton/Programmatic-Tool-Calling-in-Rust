@@ -31,6 +31,12 @@ pub struct ExecuteResult {
 // and returns the result, or the error message (`err.message`, or
 // `String(err)` for a non-Error). A Rust tool can't return `undefined`, so a
 // tool with nothing to return returns `Value::Null`.
+//
+// Rust port: the call itself (the part before the returned future) runs
+// synchronously on the sandbox thread, inside its current-thread runtime, so
+// that calls start in JavaScript call order. Keep it quick and never block
+// or spawn in it; async and I/O work belongs in the returned future, which
+// runs on the caller's runtime.
 pub type ToolFn =
     Arc<dyn Fn(Vec<Value>) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
 
@@ -75,6 +81,12 @@ impl fmt::Debug for ResolvedProvider {
 // `callTool(method, args): Promise<unknown>`; here it is a trait. Workers RPC
 // becomes a plain host call. `args` is `args[0]` from the sandbox, so it can
 // be undefined: `None`.
+//
+// Rust port: `call_tool` itself (before its returned future) runs
+// synchronously on the sandbox thread, inside its current-thread runtime, so
+// that calls start in JavaScript call order. Keep it quick and never block
+// or spawn in it; async and I/O work belongs in the returned future, which
+// runs on the caller's runtime.
 pub trait ConnectorTarget: Send + Sync {
     fn call_tool(
         &self,
