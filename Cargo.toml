@@ -30,8 +30,19 @@ rquickjs = { version = "0.15.0", features = ["futures", "macro", "loader"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util"] }
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 toml = "1.2.3"
+
+# Only the fake OAuth server in examples/ and the end-to-end tests use these;
+# the shipped binary doesn't get the server side of rmcp.
+[dev-dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+reqwest = { version = "0.13.5", default-features = false }
+sha2 = "0.10.9"
+rmcp = { version = "3.15.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 
 # Dependencies land in their own build(deps) commit, before the code that
 # uses them (Documentation/Git.md), so this lint would warn in between.
