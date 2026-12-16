@@ -219,6 +219,25 @@ pub fn too_large_message(what: &str, size: usize) -> String {
     )
 }
 
+/// Pending actions (awaiting approval) of one execution.
+// Rust port: a hole in the sparse log is `None`, which `filter` skips in
+// JavaScript too.
+fn pending_of(state: &ExecutionState) -> Vec<PendingAction> {
+    state
+        .log
+        .iter()
+        .flatten()
+        .filter(|e| e.state == ToolLogEntryState::Pending)
+        .map(|e| PendingAction {
+            execution_id: state.id.clone(),
+            seq: e.seq,
+            connector: e.connector.clone(),
+            method: e.method.clone(),
+            args: e.args.clone(),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Stable serialization for replay-divergence comparison of args.
 // ---------------------------------------------------------------------------
@@ -808,6 +827,161 @@ impl CodemodeRuntime {
         )
         .map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Approvals
+    // -----------------------------------------------------------------------
+
+    /// List pending actions awaiting approval. With an `executionId`, scopes to
+    /// that run; without one, aggregates across every **paused** run (newest
+    /// first) — so an approval UI sees every awaiting-approval run, not just
+    /// whichever happened to be started/resumed last. (Defaulting to a single
+    /// "current" run would drop pending actions when multiple runs are in flight.)
+    ///
+    /// Only **paused** runs are considered: a non-paused run can retain a stale
+    /// "pending" log entry (e.g. a resume diverged before reaching it, ending the
+    /// run as `error` while the later entry stays `pending`). Such an entry isn't
+    /// actionable — approving it is a no-op — so it must not clutter the queue.
+    // Rust port: `if (executionId)` is falsy for `""`, so `Some("")` aggregates
+    // like `None`.
+    pub async fn list_pending(
+        &self,
+        execution_id: Option<&str>,
+    ) -> Result<Vec<PendingAction>, String> {
+        let conn = self.lock();
+        if let Some(execution_id) = execution_id.filter(|id| !id.is_empty()) {
+            let state = get(&conn, execution_id)?;
+            return Ok(match state {
+                Some(state) if state.status == ExecutionStatus::Paused => pending_of(&state),
+                _ => Vec::new(),
+            });
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM cm_executions WHERE status = 'paused'
+          ORDER BY created_at DESC, id DESC",
+            )
+            .map_err(|err| err.to_string())?;
+        let paused = stmt
+            .query_map([], ExecutionRow::from_row)
+            .map_err(|err| err.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| err.to_string())?;
+        let mut out = Vec::new();
+        for row in paused {
+            out.extend(pending_of(&assemble(&conn, row)?));
+        }
+        Ok(out)
+    }
+
+    /// Reject a pending action. Ends the execution with an error.
+    ///
+    /// Returns whether it actually terminated the run: `false` when the seq isn't
+    /// pending (a stale/duplicate reject — e.g. the action was already handled by
+    /// another tab), so the caller doesn't tear down a run that's still live.
+    ///
+    /// Rejection does NOT undo actions already applied earlier in the same run —
+    /// call `rollback()` for that. See docs/codemode/approvals.md.
+    // Rust port: the entry write and the execution update run in one
+    // transaction (see `begin`).
+    pub async fn reject(&self, seq: i64, execution_id: &str) -> Result<bool, String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let Some(entry) = log_row(&tx, execution_id, seq)?.filter(|e| e.state == "pending") else {
+            return Ok(false);
+        };
+        set_entry_state(&tx, execution_id, seq, ToolLogEntryState::Reverted)?;
+        tx.execute(
+            "UPDATE cm_executions SET status = 'rejected', error = ?, updated_at = ?
+        WHERE id = ?",
+            params![
+                format!(
+                    "Action {}.{} rejected by user",
+                    entry.connector, entry.method
+                ),
+                now_ms(),
+                execution_id
+            ],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(true)
+    }
+
+    /// Expire non-terminal runs whose last state change is older than
+    /// `maxAgeMs`:
+    ///
+    /// - `paused` (awaiting approval) runs are marked **rejected**. A
+    ///   never-answered approval would otherwise live forever — paused runs are
+    ///   deliberately exempt from retention pruning.
+    /// - `running` runs are marked **error**. A run only stays `running` with a
+    ///   stale `updated_at` when the host died mid-pass (every decide/record
+    ///   touches the row), and such a run can never be resumed — without expiry
+    ///   it would be unreclaimable and exempt from pruning forever.
+    ///
+    /// Returns the expired execution ids so the host can fire the connectors'
+    /// `disposeExecution` for each. Each status flip is conditional on the
+    /// status it observed, so an id is only returned (and disposed) when this
+    /// call actually terminated the run.
+    // Rust port: `maxAgeMs` defaults to `DEFAULT_PAUSED_TTL_MS` when `None`,
+    // and the sweep runs in one transaction (see `begin`).
+    pub async fn expire_paused(&self, max_age_ms: Option<i64>) -> Result<Vec<String>, String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let cutoff = now_ms() - max_age_ms.unwrap_or(DEFAULT_PAUSED_TTL_MS);
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, status FROM cm_executions
+          WHERE status IN ('paused', 'running') AND updated_at < ?",
+            )
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| {
+                Ok((row.get::<_, String>("id")?, row.get::<_, String>("status")?))
+            })
+            .map_err(|err| err.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| err.to_string())?;
+        drop(stmt);
+        let now = now_ms();
+        let mut expired = Vec::new();
+        for (id, status) in rows {
+            let paused = status == "paused";
+            let updated = tx
+                .execute(
+                    "UPDATE cm_executions SET status = ?, error = ?, updated_at = ?
+          WHERE id = ? AND status = ?",
+                    params![
+                        if paused { "rejected" } else { "error" },
+                        if paused {
+                            "Expired awaiting approval"
+                        } else {
+                            "Expired while running — the host never completed the pass"
+                        },
+                        now,
+                        id,
+                        status
+                    ],
+                )
+                .map_err(|err| err.to_string())?;
+            if updated == 0 {
+                continue;
+            }
+            tx.execute(
+                "UPDATE cm_log SET state = 'reverted'
+          WHERE execution_id = ? AND state = 'pending'",
+                params![id],
+            )
+            .map_err(|err| err.to_string())?;
+            expired.push(id);
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(expired)
     }
 
     // -----------------------------------------------------------------------
@@ -2125,6 +2299,205 @@ mod tests {
                 rt.decide("x", 0, "c", "m", None, false, false).await,
                 Err("No execution \"x\"".to_string())
             );
+        }
+    }
+
+    mod approvals {
+        use super::*;
+        use std::time::Duration;
+
+        async fn tick() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        fn rt() -> CodemodeRuntime {
+            CodemodeRuntime::open_in_memory().unwrap()
+        }
+
+        /// A run paused on an approval call at seq 1, after an applied read at seq 0.
+        async fn paused_run(rt: &CodemodeRuntime) -> String {
+            let id = rt.begin("code", None).await.unwrap();
+            rt.decide(&id, 0, "c", "read", None, false, false)
+                .await
+                .unwrap();
+            rt.record_result(&id, 0, Some(&json!(1))).await.unwrap();
+            let decision = rt
+                .decide(&id, 1, "c", "write", Some(&json!({"p": 1})), true, false)
+                .await
+                .unwrap();
+            assert_eq!(decision, ToolDecision::Pause { seq: 1 });
+            id
+        }
+
+        fn action(id: &str) -> PendingAction {
+            PendingAction {
+                execution_id: id.to_string(),
+                seq: 1,
+                connector: "c".to_string(),
+                method: "write".to_string(),
+                args: Some(json!({"p": 1})),
+            }
+        }
+
+        async fn snapshot(rt: &CodemodeRuntime, id: &str) -> ExecutionState {
+            rt.get_execution(id).await.unwrap().unwrap()
+        }
+
+        #[tokio::test]
+        async fn list_pending_lists_the_actions_of_a_paused_run() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            assert_eq!(rt.list_pending(Some(&id)).await, Ok(vec![action(&id)]));
+            assert_eq!(rt.list_pending(Some("missing")).await, Ok(vec![]));
+        }
+
+        #[tokio::test]
+        async fn list_pending_is_empty_for_a_run_that_is_not_paused() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            rt.lock()
+                .execute("UPDATE cm_executions SET status = 'error'", [])
+                .unwrap();
+            // The stale entry is still pending.
+            assert_eq!(
+                snapshot(&rt, &id).await.log[1].as_ref().unwrap().state,
+                ToolLogEntryState::Pending
+            );
+            assert_eq!(rt.list_pending(Some(&id)).await, Ok(vec![]));
+            assert_eq!(rt.list_pending(None).await, Ok(vec![]));
+        }
+
+        #[tokio::test]
+        async fn list_pending_without_an_id_aggregates_paused_runs_newest_first() {
+            let rt = rt();
+            let first = paused_run(&rt).await;
+            tick().await;
+            let second = paused_run(&rt).await;
+            tick().await;
+            // A running run adds nothing.
+            let running = rt.begin("x", None).await.unwrap();
+            rt.decide(&running, 0, "c", "read", None, false, false)
+                .await
+                .unwrap();
+            let expected = vec![action(&second), action(&first)];
+            assert_eq!(rt.list_pending(None).await, Ok(expected.clone()));
+            assert_eq!(rt.list_pending(Some("")).await, Ok(expected));
+        }
+
+        #[tokio::test]
+        async fn reject_of_a_pending_entry_ends_the_run() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            assert_eq!(rt.reject(1, &id).await, Ok(true));
+            let state = snapshot(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Rejected);
+            assert_eq!(
+                state.error.as_deref(),
+                Some("Action c.write rejected by user")
+            );
+            assert_eq!(
+                state.log[1].as_ref().unwrap().state,
+                ToolLogEntryState::Reverted
+            );
+            // The applied read is untouched.
+            assert_eq!(
+                state.log[0].as_ref().unwrap().state,
+                ToolLogEntryState::Applied
+            );
+            assert_eq!(rt.list_pending(None).await, Ok(vec![]));
+        }
+
+        #[tokio::test]
+        async fn a_second_reject_of_the_same_seq_returns_false() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            assert_eq!(rt.reject(1, &id).await, Ok(true));
+            let before = snapshot(&rt, &id).await;
+            tick().await;
+            assert_eq!(rt.reject(1, &id).await, Ok(false));
+            assert_eq!(snapshot(&rt, &id).await, before);
+        }
+
+        #[tokio::test]
+        async fn reject_of_an_executing_applied_or_missing_entry_returns_false() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            // Approved: the run resumes and the entry is executing before it runs.
+            rt.lock()
+                .execute("UPDATE cm_executions SET status = 'running'", [])
+                .unwrap();
+            assert_eq!(
+                rt.decide(&id, 1, "c", "write", Some(&json!({"p": 1})), true, false)
+                    .await,
+                Ok(ToolDecision::Execute { seq: 1 })
+            );
+            let before = snapshot(&rt, &id).await;
+            tick().await;
+            // Executing, applied (seq 0), and missing (seq 9).
+            for seq in [1, 0, 9] {
+                assert_eq!(rt.reject(seq, &id).await, Ok(false), "seq {seq}");
+            }
+            assert_eq!(rt.reject(1, "missing").await, Ok(false));
+            assert_eq!(snapshot(&rt, &id).await, before);
+        }
+
+        #[tokio::test]
+        async fn expire_paused_rejects_a_stale_paused_run() {
+            let rt = rt();
+            let id = paused_run(&rt).await;
+            tick().await;
+            assert_eq!(rt.expire_paused(Some(0)).await, Ok(vec![id.clone()]));
+            let state = snapshot(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Rejected);
+            assert_eq!(state.error.as_deref(), Some("Expired awaiting approval"));
+            assert_eq!(
+                state.log[1].as_ref().unwrap().state,
+                ToolLogEntryState::Reverted
+            );
+            assert_eq!(
+                state.log[0].as_ref().unwrap().state,
+                ToolLogEntryState::Applied
+            );
+        }
+
+        #[tokio::test]
+        async fn expire_paused_errors_a_stale_running_run() {
+            let rt = rt();
+            let id = rt.begin("x", None).await.unwrap();
+            tick().await;
+            assert_eq!(rt.expire_paused(Some(0)).await, Ok(vec![id.clone()]));
+            let state = snapshot(&rt, &id).await;
+            assert_eq!(state.status, ExecutionStatus::Error);
+            assert_eq!(
+                state.error.as_deref(),
+                Some("Expired while running — the host never completed the pass")
+            );
+        }
+
+        #[tokio::test]
+        async fn expire_paused_leaves_fresh_and_completed_runs_alone() {
+            let rt = rt();
+            let done = rt.begin("x", None).await.unwrap();
+            rt.complete(&done, None, None).await.unwrap();
+            let fresh = rt.begin("x", None).await.unwrap();
+            tick().await;
+            // The default max age is a day: nothing is old enough.
+            assert_eq!(rt.expire_paused(None).await, Ok(vec![]));
+            // Even with a zero max age a completed run is never touched.
+            assert_eq!(rt.expire_paused(Some(0)).await, Ok(vec![fresh.clone()]));
+            let state = snapshot(&rt, &done).await;
+            assert_eq!(state.status, ExecutionStatus::Completed);
+            assert_eq!(state.error, None);
+        }
+
+        #[tokio::test]
+        async fn a_second_expire_sweep_returns_nothing() {
+            let rt = rt();
+            paused_run(&rt).await;
+            rt.begin("x", None).await.unwrap();
+            tick().await;
+            assert_eq!(rt.expire_paused(Some(0)).await.unwrap().len(), 2);
+            assert_eq!(rt.expire_paused(Some(0)).await, Ok(vec![]));
         }
     }
 }
