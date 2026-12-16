@@ -8,6 +8,7 @@ pub mod executor_types;
 pub mod js;
 pub mod json_schema_types;
 pub mod normalize;
+pub mod tool_types;
 pub mod truncate;
 pub mod utils;
 
