@@ -3,7 +3,7 @@ name = "ptc"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "A Rust port of Cloudflare's Code Mode: models write JavaScript that chains MCP tool calls"
+description = "A program that lets a model call tools by writing code, inspired by Cloudflare's Code Mode"
 
 [lib]
 name = "ptc"
