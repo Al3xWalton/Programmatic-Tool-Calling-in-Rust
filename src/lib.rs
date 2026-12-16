@@ -11,6 +11,7 @@ pub mod js;
 pub mod json_schema_types;
 pub mod mcp;
 pub mod normalize;
+pub mod proxy_tool;
 pub mod resolve;
 pub mod run_code;
 pub mod runtime;
@@ -36,6 +37,7 @@ pub use json_schema_types::{
     json_schema_to_type,
 };
 pub use normalize::normalize_code;
+pub use proxy_tool::{ProxyToolInput, ProxyToolOutput, TransformResult};
 pub use resolve::resolve_provider;
 pub use run_code::run_code;
 pub use runtime::{
