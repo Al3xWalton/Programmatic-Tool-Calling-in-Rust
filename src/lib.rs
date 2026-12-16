@@ -8,6 +8,7 @@ pub mod executor;
 pub mod executor_types;
 pub mod js;
 pub mod json_schema_types;
+pub mod mcp;
 pub mod normalize;
 pub mod resolve;
 pub mod run_code;
