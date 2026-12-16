@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,6 +29,12 @@ use rmcp::service::{ClientInitializeError, RequestContext, RunningService, Servi
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, RoleServer, ServiceExt};
+
+use ptc::connectors::{
+    CodemodeConnector, McpConnectionLike, McpConnector, McpConnectorHost, McpTool,
+};
+use ptc::executor_types::BoxFuture;
+use serde_json::Value;
 
 use crate::config::ServerConfig;
 
@@ -51,20 +58,13 @@ impl Hub {
             clients: HashMap::new(),
             tools: Vec::new(),
         };
-        let mut sorted = clients;
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, client) in sorted {
-            match client.list_all_tools().await {
-                Ok(tools) => {
-                    for mut tool in tools {
-                        tool.name = format!("{name}.{}", tool.name).into();
-                        hub.tools.push(tool);
-                    }
-                    hub.clients.insert(name, client);
+        for (name, client) in sorted(clients) {
+            if let Some(tools) = list_tools(&name, &client).await {
+                for mut tool in tools {
+                    tool.name = format!("{name}.{}", tool.name).into();
+                    hub.tools.push(tool);
                 }
-                Err(e) => {
-                    eprintln!("ptc: server \"{name}\" left out: listing its tools failed: {e}")
-                }
+                hub.clients.insert(name, client);
             }
         }
         hub
@@ -73,27 +73,7 @@ impl Hub {
     /// Connects every server at once. Each one that fails is reported on
     /// stderr in one line and left out; the rest carry on.
     pub async fn connect(servers: &BTreeMap<String, ServerConfig>) -> Self {
-        let mut set = tokio::task::JoinSet::new();
-        for (name, cfg) in servers {
-            let (name, cfg) = (name.clone(), cfg.clone());
-            set.spawn(async move {
-                let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&cfg))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))
-                    });
-                (name, result)
-            });
-        }
-        let mut clients = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((name, Ok(client))) => clients.push((name, client)),
-                Ok((name, Err(e))) => eprintln!("ptc: server \"{name}\" left out: {e:#}"),
-                Err(e) => eprintln!("ptc: a server task failed: {e}"),
-            }
-        }
-        Self::new(clients).await
+        Self::new(connect_clients(servers).await).await
     }
 
     /// How many servers are connected.
@@ -101,6 +81,163 @@ impl Hub {
         self.clients.len()
     }
 }
+
+/// Connects every server at once. Each one that fails is reported on stderr
+/// in one line and left out; the rest carry on.
+async fn connect_clients(servers: &BTreeMap<String, ServerConfig>) -> Vec<(String, Client)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (name, cfg) in servers {
+        let (name, cfg) = (name.clone(), cfg.clone());
+        set.spawn(async move {
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&cfg))
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs())));
+            (name, result)
+        });
+    }
+    let mut clients = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((name, Ok(client))) => clients.push((name, client)),
+            Ok((name, Err(e))) => eprintln!("ptc: server \"{name}\" left out: {e:#}"),
+            Err(e) => eprintln!("ptc: a server task failed: {e}"),
+        }
+    }
+    clients
+}
+
+/// Clients in server-name order, so listings don't depend on connect timing.
+fn sorted(mut clients: Vec<(String, Client)>) -> Vec<(String, Client)> {
+    clients.sort_by(|a, b| a.0.cmp(&b.0));
+    clients
+}
+
+/// Lists a server's tools. A failed listing is reported on stderr and the
+/// server is left out (`None`).
+async fn list_tools(name: &str, client: &Client) -> Option<Vec<Tool>> {
+    match client.list_all_tools().await {
+        Ok(tools) => Some(tools),
+        Err(e) => {
+            eprintln!("ptc: server \"{name}\" left out: listing its tools failed: {e}");
+            None
+        }
+    }
+}
+
+/// One connected server for the durable runtime: its tools are listed once,
+/// at connect time, and calls go to it under each tool's own name.
+pub struct UpstreamConnection {
+    name: String,
+    client: Client,
+    instructions: Option<String>,
+    tools: Vec<McpTool>,
+}
+
+impl UpstreamConnection {
+    /// `None` (after a stderr line) when the server's listing fails.
+    async fn new(name: String, client: Client) -> Option<Self> {
+        let tools = list_tools(&name, &client).await?;
+        let instructions = client
+            .peer_info()
+            .and_then(|info| info.instructions.clone());
+        Some(UpstreamConnection {
+            name,
+            client,
+            instructions,
+            tools: tools.into_iter().map(mcp_tool).collect(),
+        })
+    }
+}
+
+fn mcp_tool(tool: Tool) -> McpTool {
+    McpTool {
+        name: tool.name.to_string(),
+        description: tool.description.map(|d| d.to_string()),
+        input_schema: Value::Object((*tool.input_schema).clone()),
+        output_schema: tool.output_schema.map(|s| Value::Object((*s).clone())),
+    }
+}
+
+impl McpConnectionLike for UpstreamConnection {
+    fn name(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn instructions(&self) -> Option<String> {
+        self.instructions.clone()
+    }
+
+    fn tools(&self) -> Option<Vec<McpTool>> {
+        Some(self.tools.clone())
+    }
+
+    fn call_tool(
+        &self,
+        name: &str,
+        arguments: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let name = name.to_string();
+        Box::pin(async move {
+            let mut params = CallToolRequestParams::new(name);
+            match arguments {
+                None | Some(Value::Null) => {}
+                Some(Value::Object(map)) => params = params.with_arguments(map),
+                Some(_) => return Err("a tool's arguments must be an object".to_string()),
+            }
+            match self.client.call_tool(params).await {
+                Ok(result) => serde_json::to_value(&result).map_err(|e| e.to_string()),
+                Err(ServiceError::McpError(e)) => Err(e.message.to_string()),
+                Err(e) => Err(format!("server \"{}\" failed: {e}", self.name)),
+            }
+        })
+    }
+}
+
+/// The connector for one configured server, named by its config name.
+struct UpstreamConnector {
+    name: String,
+    connection: Arc<UpstreamConnection>,
+}
+
+impl McpConnector for UpstreamConnector {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn create_connection(&self) -> BoxFuture<'_, Result<Arc<dyn McpConnectionLike>, String>> {
+        Box::pin(async move {
+            let connection: Arc<dyn McpConnectionLike> = self.connection.clone();
+            Ok(connection)
+        })
+    }
+}
+
+/// Connects every server and returns one connector per server that is up,
+/// in name order. A server whose listing fails, or whose name is Code Mode's
+/// reserved `codemode`, is left out with one stderr line.
+pub async fn connect_connectors(
+    servers: &BTreeMap<String, ServerConfig>,
+) -> Vec<Arc<dyn CodemodeConnector>> {
+    let mut connectors: Vec<Arc<dyn CodemodeConnector>> = Vec::new();
+    for (name, client) in sorted(connect_clients(servers).await) {
+        if name == RESERVED_NAME {
+            eprintln!(
+                "ptc: server \"{name}\" left out: \"{RESERVED_NAME}\" is reserved by Code Mode in --durable mode; rename it in the config"
+            );
+            continue;
+        }
+        if let Some(connection) = UpstreamConnection::new(name.clone(), client).await {
+            connectors.push(Arc::new(McpConnectorHost::new(UpstreamConnector {
+                name,
+                connection: Arc::new(connection),
+            })));
+        }
+    }
+    connectors
+}
+
+/// The one connector name Code Mode's runtime refuses.
+const RESERVED_NAME: &str = "codemode";
 
 /// Starts or reaches one server and completes the MCP handshake.
 async fn open(cfg: &ServerConfig) -> Result<Client> {

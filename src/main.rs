@@ -5,6 +5,7 @@
 //! are ptc's own, not part of Code Mode's API.
 
 mod config;
+mod durable;
 mod upstream;
 
 use std::path::PathBuf;
@@ -15,6 +16,9 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use ptc::executor::{QuickJsExecutor, QuickJsExecutorOptions};
 use ptc::mcp::{CodeMcpServerOptions, code_mcp_server};
+use ptc::proxy_tool::FacetHost;
+use ptc::runtime_handle::{CreateCodemodeRuntimeOptions, create_codemode_runtime};
+use ptc::truncate::truncate_result;
 use rmcp::ServiceExt;
 
 #[derive(Parser)]
@@ -34,6 +38,16 @@ enum Command {
         /// Execution timeout for one `code` call, in milliseconds (default 60000).
         #[arg(long, value_name = "MS")]
         timeout: Option<u64>,
+        /// Run scripts on the durable runtime: each connected server is a global
+        /// (`demo.add({...})`), every run and tool call is recorded in a SQLite
+        /// database, and `codemode.search` and `codemode.describe` find tools.
+        #[arg(long)]
+        durable: bool,
+        /// Directory for the durable runtime's database (default:
+        /// ~/.ptc/runtime). It holds tool arguments and results, so it is
+        /// created readable by its owner only.
+        #[arg(long, value_name = "PATH", requires = "durable")]
+        db_dir: Option<PathBuf>,
     },
 }
 
@@ -41,7 +55,12 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Serve { config, timeout } => serve(config, timeout).await,
+        Command::Serve {
+            config,
+            timeout,
+            durable,
+            db_dir,
+        } => serve(config, timeout, durable, db_dir).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -54,7 +73,12 @@ async fn main() -> ExitCode {
 
 /// Loads the config, connects the hub and serves until the client leaves.
 /// stdout belongs to the protocol, so everything said here goes to stderr.
-async fn serve(config_flag: Option<PathBuf>, timeout: Option<u64>) -> Result<()> {
+async fn serve(
+    config_flag: Option<PathBuf>,
+    timeout: Option<u64>,
+    durable: bool,
+    db_dir: Option<PathBuf>,
+) -> Result<()> {
     let loaded = match config::default_path(config_flag) {
         Some(path) => config::load(&path)?,
         None => config::Loaded::default(),
@@ -63,15 +87,20 @@ async fn serve(config_flag: Option<PathBuf>, timeout: Option<u64>) -> Result<()>
         eprintln!("ptc: {problem}");
     }
 
-    let hub = upstream::Hub::connect(&loaded.servers).await;
-    if hub.server_count() == 0 {
-        eprintln!("ptc: no MCP servers connected; the code tool has no upstream tools");
-    }
-
     let executor = Arc::new(QuickJsExecutor::new(QuickJsExecutorOptions {
         timeout,
         ..Default::default()
     }));
+    if durable {
+        let dir = runtime_dir(db_dir)?;
+        let server = durable_server(&loaded.servers, executor, &dir).await?;
+        return serve_stdio(server).await;
+    }
+
+    let hub = upstream::Hub::connect(&loaded.servers).await;
+    if hub.server_count() == 0 {
+        eprintln!("ptc: no MCP servers connected; the code tool has no upstream tools");
+    }
     let server = code_mcp_server(CodeMcpServerOptions {
         server: hub,
         executor,
@@ -81,10 +110,73 @@ async fn serve(config_flag: Option<PathBuf>, timeout: Option<u64>) -> Result<()>
     .map_err(|e| anyhow!(e))
     .context("starting the code server")?;
 
-    let running = server
+    serve_stdio(server).await
+}
+
+/// Serves `handler` on stdio until the client leaves.
+async fn serve_stdio<H: rmcp::ServerHandler>(handler: H) -> Result<()> {
+    let running = handler
         .serve(rmcp::transport::stdio())
         .await
         .context("serving on stdio")?;
     running.waiting().await.context("serving on stdio")?;
     Ok(())
+}
+
+/// The runtime directory: `--db-dir`, else `~/.ptc/runtime`, created with
+/// mode 0700 on Unix when missing (the database holds tool arguments and
+/// results). A directory that already exists keeps its permissions.
+fn runtime_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
+    let dir = flag
+        .or_else(|| dirs::home_dir().map(|h| h.join(".ptc").join("runtime")))
+        .ok_or_else(|| anyhow!("no home directory; pass --db-dir"))?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Connects the servers as connectors and opens the durable runtime in `dir`.
+/// Expires stale runs once, at startup: there is no background loop.
+async fn durable_server(
+    servers: &std::collections::BTreeMap<String, config::ServerConfig>,
+    executor: Arc<QuickJsExecutor>,
+    dir: &std::path::Path,
+) -> Result<durable::DurableServer> {
+    let connectors = upstream::connect_connectors(servers).await;
+    if connectors.is_empty() {
+        eprintln!("ptc: no MCP servers connected; the code tool has no upstream tools");
+    }
+    let handle = create_codemode_runtime(CreateCodemodeRuntimeOptions {
+        ctx: Arc::new(FacetHost::directory(dir)),
+        connectors,
+        executor,
+        name: None,
+        max_executions: None,
+        // Code Mode's doc on `transformResult`: `(r) => truncateResult(r)` to
+        // cap response size; the raw result stays on the audit trail.
+        transform_result: Some(Arc::new(|result| {
+            Box::pin(async move { Ok(result.map(|r| truncate_result(&r, None).into_owned())) })
+        })),
+    })
+    .map_err(|e| anyhow!(e))
+    .context("starting the durable runtime")?;
+    let expired = handle
+        .expire_paused(None)
+        .await
+        .map_err(|e| anyhow!(e))
+        .with_context(|| format!("opening the runtime database in {}", dir.display()))?;
+    if !expired.is_empty() {
+        eprintln!(
+            "ptc: expired {} stale run(s) left over from earlier sessions",
+            expired.len()
+        );
+    }
+    durable::DurableServer::new(handle)
+        .map_err(|e| anyhow!(e))
+        .context("starting the code server")
 }
