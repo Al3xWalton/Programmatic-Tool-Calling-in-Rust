@@ -1245,6 +1245,28 @@ async fn serve_keeps_sending_the_configs_headers_with_the_token() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stored_sign_in_replaces_an_authorization_header_in_the_config() {
+    let fake = start_fake_oauth(&["--require-header", "x-other=v"]).await;
+    let (guard, config) = fake_only_config(
+        "authz",
+        &fake,
+        "headers = { Authorization = \"Bearer wrong\", X-Other = \"v\" }",
+    );
+    sign_in(&config).await;
+    let served = serve_config(guard, &config, &[]).await;
+    let (is_error, text) = run(
+        &served.session,
+        "async () => await codemode.fake_whoami({})",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("fake-user"), "{text}");
+    let stderr = served.stderr_text().await;
+    assert!(!stderr.contains("left out"), "{stderr}");
+    assert_no_token_text(&format!("{text}{stderr}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_cross_origin_redirect_never_receives_the_token() {
     // Another "host" (a different port) that records whether anyone connects.
     let other = tokio::net::TcpListener::bind(("127.0.0.1", 0))

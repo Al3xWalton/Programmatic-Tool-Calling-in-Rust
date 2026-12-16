@@ -457,8 +457,6 @@ async fn open(name: &str, cfg: &ServerConfig, tail: &StderrTail) -> Result<Clien
                 .map_err(|_| anyhow!("the value of header \"{k}\" is not valid"))?;
             headers.insert(name, value);
         }
-        let config =
-            StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
         // A stored sign-in (`ptc auth login`) makes the server a signed-in one.
         let stored = match &cfg.auth_dir {
             Some(dir) => {
@@ -468,6 +466,8 @@ async fn open(name: &str, cfg: &ServerConfig, tail: &StderrTail) -> Result<Clien
             None => None,
         };
         let Some((store, saved)) = stored else {
+            let config =
+                StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
             return ().serve(StreamableHttpClientTransport::from_config(config))
                 .await
                 .map_err(|e| init_error(e, name, false));
@@ -492,6 +492,11 @@ async fn open(name: &str, cfg: &ServerConfig, tail: &StderrTail) -> Result<Clien
                 .configure_client(client)
                 .map_err(|e| anyhow!("setting up the sign-in failed: {}", plain(&e)))?;
         }
+        // The token takes the place of a configured `Authorization` header:
+        // rmcp would otherwise send both. Other headers are still sent.
+        headers.remove(&http::header::AUTHORIZATION);
+        let config =
+            StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
         let client = AuthClient::new(signed_in_client()?, manager);
         ().serve(StreamableHttpClientTransport::with_client(client, config))
             .await

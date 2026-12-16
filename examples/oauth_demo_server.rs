@@ -381,6 +381,13 @@ where
                     .is_some_and(|until| *until > Instant::now())
             });
             if live {
+                // One token only: a second Authorization header is refused.
+                if req.headers().get_all("authorization").iter().count() != 1 {
+                    return Ok(json_reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "more than one Authorization header"}),
+                    ));
+                }
                 if let Some(to) = &shared.redirect_mcp_to {
                     return Ok(Response::builder()
                         .status(StatusCode::TEMPORARY_REDIRECT)
