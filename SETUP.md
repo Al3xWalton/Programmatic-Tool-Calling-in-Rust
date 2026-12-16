@@ -6,9 +6,10 @@ code, inspired by Cloudflare's Code Mode, and connecting its MCP server
 check its result, and stop with a clear message to the user if a step fails.
 Do not skip the checks.
 
-The user must do two things themselves: accept the terms in step 0, and
-decide in step 5 which MCP servers ptc wraps and which of their tools need
-approval. Everything else you can do.
+The user must do three things themselves: accept the terms in step 0, decide
+in step 5 which MCP servers ptc wraps and which of their tools need approval,
+and sign in to any `url` server that needs a browser sign-in in step 7.
+Everything else you can do.
 
 ## 0. Show the user the terms, and get their agreement
 
@@ -74,7 +75,8 @@ Check that it worked:
 ## 5. Configure the MCP servers (the user decides)
 
 ptc reads `~/.ptc/config.toml` (or the file named by `$PTC_CONFIG`). It has
-no sign-in: each MCP server brings its own credentials in its config entry.
+no account of its own. A `command` server brings its credentials in `env`. A
+`url` server takes them in `headers`, or signs in through the browser (step 7).
 
 If the file exists, show it to the user (hide the values of `env` and
 `headers`, and never print a token) and ask before changing anything.
@@ -138,7 +140,27 @@ In durable mode, tell the user that the `approve` tool is the check on what
 runs: their client's permission prompt must stay on for it, and they should
 read what it shows before they allow it.
 
-## 7. Verify
+## 7. Sign in to servers that need it (the user does this)
+
+```bash
+~/.cargo/bin/ptc auth status
+```
+
+This lists each `url` server as signed in, `needs_sign_in` or using `headers`.
+It makes no network calls and prints no token. If a server needs a sign-in,
+ask the user to run this in their own terminal, once per server, because it
+opens their browser:
+
+```bash
+~/.cargo/bin/ptc auth login <server>
+```
+
+**Do not run `ptc auth login` for them.** If their machine has no browser,
+they can add `--no-browser` and open the address it prints. Then run
+`ptc auth status` again to check, and reconnect the client so `ptc serve`
+picks the sign-in up. Skip this step if no server needs it.
+
+## 8. Verify
 
 Once reconnected, call the `code` tool with a tiny script:
 
@@ -176,6 +198,12 @@ or run `~/.cargo/bin/ptc update --apply` in a terminal.
   `url` (or neither), an empty `requires_approval` entry, or a key that looks
   like a misspelt `requires_approval` (such as `require_approval`). Fix the
   file, then reconnect.
+- ``ptc: server "<name>" left out: needs a sign-in: run `ptc auth login
+  <name>` ``: that `url` server wants a browser sign-in. Ask the user to run
+  that command (step 7), then reconnect.
+- ``ptc: server "<name>" left out: its sign-in has expired or was revoked: run
+  `ptc auth login <name>` ``: the stored sign-in no longer works. The user
+  signs in again with that command, then reconnects.
 - `ptc: server "<name>" left out: ...`: ptc could not use that server. The
   rest of the message says why, for example that its connection closed (its
   command failed or a path does not exist), listing its tools failed, or

@@ -411,13 +411,17 @@ headers = { Authorization = "Bearer <token>" }
 | Key | Meaning |
 | --- | --- |
 | `command`, `args`, `env`, `cwd` | Start a server and talk to it over stdio. |
-| `url`, `headers` | Reach a server over streamable HTTP. ptc doesn't support OAuth sign-in, so add a token in `headers` if the server accepts one. |
+| `url`, `headers` | Reach a server over streamable HTTP. Add a token in `headers` if the server accepts one, or sign in through the browser (below). |
 | `disabled` | Set `true` to skip the entry. |
 | `requires_approval` | Tool names that need approval, as the server lists them. See [approvals](approvals.md). |
 
 Set exactly one of `command` and `url`. The name after `servers.` is sanitized into a JavaScript identifier for scripts (`aws-mcp` becomes `aws_mcp`; ptc notes the change on stderr, and if two names sanitize alike the first by name order is kept). In `--durable` mode the result can't be `codemode`.
 
-An entry that is wrong is skipped, with one line on stderr, and the rest carry on. That covers a bad name, both or neither of `command` and `url`, a server that fails to start or list its tools (a stdio server's last stderr lines, with secrets hidden, are added to that line so it says why), and a misspelt or unknown `requires_approval` (see [approvals](approvals.md)). A config file that isn't valid TOML, or has a wrongly typed value under `[servers]`, is different: it stops `ptc serve` with an error that names the line.
+A `url` server that needs a browser sign-in (OAuth) is signed in with `ptc auth login <server>`. ptc finds the server's sign-in details, registers itself as a client named `ptc`, and opens your browser (`--no-browser` prints the address instead). The browser comes back to a one-request listener on `127.0.0.1`. `ptc auth status` shows what is signed in, and `ptc auth logout <server>` deletes a sign-in. Servers that don't offer dynamic client registration aren't supported.
+
+The tokens are stored one file per server in an `auth/` folder next to the config file (`~/.ptc/auth/` by default). The folder is mode 0700 and each file 0600, and ptc refuses to use a folder that group or others can open. A stored sign-in takes the place of an `Authorization` header in `headers`; other headers are still sent. `ptc serve` renews the token on its own, and two `ptc serve` processes share a lock so they don't both spend one refresh token. ptc never prints a token.
+
+An entry that is wrong is skipped, with one line on stderr, and the rest carry on. That covers a bad name, both or neither of `command` and `url`, a `url` server that is not signed in (``needs a sign-in: run `ptc auth login <server>` ``), a signed-in server whose sign-in no longer works (``its sign-in has expired or was revoked: run `ptc auth login <server>` ``), a server that fails to start or list its tools (a stdio server's last stderr lines, with secrets hidden, are added to that line so it says why), and a misspelt or unknown `requires_approval` (see [approvals](approvals.md)). A config file that isn't valid TOML, or has a wrongly typed value under `[servers]`, is different: it stops `ptc serve` with an error that names the line.
 
 What the script sees depends on the mode:
 

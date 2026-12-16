@@ -79,6 +79,9 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
 ```
 
+A `url` server that needs a browser sign-in (OAuth) is signed in with
+`ptc auth login <server>`. See [docs/connectors.md](docs/connectors.md).
+
 Connect an agent (prints the exact command or config for your client)
 
 ```bash
@@ -108,6 +111,11 @@ client.
   tools: `code`, `approve`, `reject`, `pending` and `save_snippet`.
 - `mcp install --client claude|codex|cursor [--durable]`: print the command
   or config that registers ptc with a client.
+- `auth login <server> [--no-browser]`: sign in to one `url` server in your
+  browser. `--no-browser` prints the address instead of opening it.
+- `auth status [--json]`: show which `url` servers are signed in, need a
+  sign-in or use `headers`. It makes no network calls and prints no token.
+- `auth logout <server>`: delete that server's stored sign-in.
 - `update [--apply] [--json]`: check for a newer version, and with `--apply`
   pull `main` and reinstall. `--json` prints the report as JSON (not with
   `--apply`).
