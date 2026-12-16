@@ -7,6 +7,7 @@ pub mod describe;
 pub mod mcp;
 pub mod openapi;
 pub mod search;
+pub mod toolset;
 pub mod types;
 
 pub use base::{CodemodeConnector, ConnectorTool, ConnectorTools};

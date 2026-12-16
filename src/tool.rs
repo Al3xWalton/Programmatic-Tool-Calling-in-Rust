@@ -54,7 +54,7 @@ fn type_validation_error(value: &Value, cause: &str) -> String {
 // not compile (invalid, or a `$ref` that can't be resolved, since the crate is
 // built without network or file resolution) means no validation, as a
 // TypeScript schema without a `validate` function runs unchecked.
-fn extract_fns(tools: &ToolProviderTools) -> IndexMap<String, ToolFn> {
+pub(crate) fn extract_fns(tools: &ToolProviderTools) -> IndexMap<String, ToolFn> {
     let mut fns: IndexMap<String, ToolFn> = IndexMap::new();
 
     for (name, t) in tools {

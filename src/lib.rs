@@ -42,6 +42,7 @@ pub use snippet::{SaveSnippetOptions, Snippet};
 // Rust port: `tool::resolve_provider` (ai.ts's schema-validating one) is not
 // re-exported: it would clash with `resolve::resolve_provider`, which
 // index.ts exports. It stays at `ptc::tool::resolve_provider`.
+pub use connectors::toolset::{ToolSetConnector, ToolSetConnectorOptions, tool_set_connector};
 pub use tool::{CodeTool, ai_tools, create_code_tool};
 pub use tool_types::{ToolDescriptor, ToolDescriptors, generate_types};
 pub use truncate::{TruncateOptions, truncate_response, truncate_result};
