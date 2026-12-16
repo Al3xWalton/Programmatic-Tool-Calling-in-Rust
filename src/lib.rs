@@ -7,6 +7,7 @@ pub mod codec;
 pub mod js;
 pub mod json_schema_types;
 pub mod normalize;
+pub mod truncate;
 pub mod utils;
 
 pub use json_schema_types::{
@@ -14,4 +15,5 @@ pub use json_schema_types::{
     json_schema_to_type,
 };
 pub use normalize::normalize_code;
+pub use truncate::{TruncateOptions, truncate_response, truncate_result};
 pub use utils::sanitize_tool_name;

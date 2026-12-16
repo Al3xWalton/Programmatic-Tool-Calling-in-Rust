@@ -197,6 +197,25 @@ fn write_pretty(value: &Value, depth: usize, out: &mut String) {
     }
 }
 
+/// `n.toLocaleString()` for an integer, in the en-US locale: digits grouped
+/// in threes with commas, and a leading `-` for a negative number.
+// Rust port: only integers are needed (the callers format counts), so this
+// takes an `i64` instead of a JavaScript number.
+pub fn to_locale_string(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    if n < 0 {
+        out.push('-');
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,6 +363,32 @@ mod tests {
             assert_eq!(json_stringify_pretty(&json!(1.0)), "1");
             assert_eq!(json_stringify_pretty(&json!("a\nb")), "\"a\\nb\"");
             assert_eq!(json_stringify_pretty(&json!([1, 2])), "[\n  1,\n  2\n]");
+        }
+    }
+
+    mod to_locale_string {
+        use super::*;
+
+        #[test]
+        fn groups_digits_in_threes() {
+            assert_eq!(to_locale_string(1234567), "1,234,567");
+            assert_eq!(to_locale_string(1000), "1,000");
+            assert_eq!(to_locale_string(100000), "100,000");
+            assert_eq!(to_locale_string(70000), "70,000");
+        }
+
+        #[test]
+        fn leaves_short_numbers_alone() {
+            assert_eq!(to_locale_string(999), "999");
+            assert_eq!(to_locale_string(0), "0");
+            assert_eq!(to_locale_string(7), "7");
+        }
+
+        #[test]
+        fn keeps_the_sign() {
+            assert_eq!(to_locale_string(-1234), "-1,234");
+            assert_eq!(to_locale_string(-12), "-12");
+            assert_eq!(to_locale_string(i64::MIN), "-9,223,372,036,854,775,808");
         }
     }
 }
