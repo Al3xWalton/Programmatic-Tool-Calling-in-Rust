@@ -10,6 +10,7 @@ pub mod js;
 pub mod json_schema_types;
 pub mod normalize;
 pub mod resolve;
+pub mod run_code;
 pub mod shared;
 pub mod tool_types;
 pub mod truncate;
@@ -25,5 +26,6 @@ pub use json_schema_types::{
 };
 pub use normalize::normalize_code;
 pub use resolve::resolve_provider;
+pub use run_code::run_code;
 pub use truncate::{TruncateOptions, truncate_response, truncate_result};
 pub use utils::sanitize_tool_name;
