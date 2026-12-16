@@ -24,6 +24,7 @@ use rmcp::{ClientHandler, RoleClient, RoleServer, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::codec::json_view;
 use crate::executor_types::{BoxFuture, Executor, ResolvedProvider, ToolFn, tool_fn};
 use crate::js::{json_stringify, json_stringify_pretty, replace_first};
 use crate::json_schema_types::{
@@ -49,25 +50,32 @@ fn utf16_len(s: &str) -> usize {
 /// pretty-printed when that still fits, compact otherwise.
 // Rust port: `content` is `Option<&Value>`; `None` is JavaScript `undefined`,
 // which `JSON.stringify` turns into `undefined`, so the text is "undefined".
-pub fn response_text(content: Option<&Value>) -> String {
+// The result's binary and BigInt values stay in their codec envelopes, so
+// `json_view` first gives what `JSON.stringify` sees for them in Code Mode: a
+// `Uint8Array` as an index-keyed object, an `ArrayBuffer` as `{}`. A BigInt
+// makes `JSON.stringify` throw: `truncateResult` catches that and returns the
+// value, and the throw from the next `JSON.stringify` here reaches the code
+// tool's handler, which answers `Error: <message>`; so it is an `Err`.
+pub fn response_text(content: Option<&Value>) -> Result<String, String> {
     let Some(content) = content else {
-        return "undefined".to_string();
+        return Ok("undefined".to_string());
     };
+    let content = json_view(content, None)?;
     let shaped = truncate_result(
-        content,
+        &content,
         Some(&TruncateOptions {
             max_chars: Some(MAX_RESPONSE_CHARS),
             max_tokens: None,
         }),
     );
     if let Value::String(s) = shaped.as_ref() {
-        return s.clone();
+        return Ok(s.clone());
     }
     let pretty = json_stringify_pretty(&shaped);
     if utf16_len(&pretty) <= MAX_RESPONSE_CHARS {
-        pretty
+        Ok(pretty)
     } else {
-        json_stringify(&shaped)
+        Ok(json_stringify(&shaped))
     }
 }
 
@@ -384,9 +392,13 @@ impl CodeMcpServer {
             Some(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
-            None => CallToolResult::success(vec![ContentBlock::text(response_text(
-                result.result.as_ref(),
-            ))]),
+            None => match response_text(result.result.as_ref()) {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {}",
+                    format_error(&error)
+                ))]),
+            },
         }
     }
 }
@@ -845,9 +857,13 @@ impl OpenApiMcpServer {
             Some(error) => {
                 CallToolResult::error(vec![ContentBlock::text(format!("Error: {error}"))])
             }
-            None => CallToolResult::success(vec![ContentBlock::text(response_text(
-                result.result.as_ref(),
-            ))]),
+            None => match response_text(result.result.as_ref()) {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Error: {}",
+                    format_error(&error)
+                ))]),
+            },
         }
     }
 }
@@ -913,18 +929,30 @@ mod tests {
 
         #[test]
         fn undefined_is_the_word_undefined() {
-            assert_eq!(response_text(None), "undefined");
+            assert_eq!(response_text(None).unwrap(), "undefined");
         }
 
         #[test]
         fn a_short_string_comes_back_as_is() {
-            assert_eq!(response_text(Some(&json!("hi \"there\""))), "hi \"there\"");
+            assert_eq!(
+                response_text(Some(&json!("hi \"there\""))).unwrap(),
+                "hi \"there\""
+            );
+        }
+
+        #[test]
+        fn an_envelope_shaped_object_with_invalid_base64_is_printed_as_it_is() {
+            let value = json!({"__codemode_binary_v1__": "Uint8Array", "data": "a"});
+            assert_eq!(
+                response_text(Some(&value)).unwrap(),
+                json_stringify_pretty(&value)
+            );
         }
 
         #[test]
         fn a_value_is_pretty_printed_when_it_fits() {
             assert_eq!(
-                response_text(Some(&json!({"a": [1, 2]}))),
+                response_text(Some(&json!({"a": [1, 2]}))).unwrap(),
                 "{\n  \"a\": [\n    1,\n    2\n  ]\n}"
             );
         }
@@ -936,7 +964,7 @@ mod tests {
             let compact = json_stringify(&value);
             assert!(utf16_len(&compact) <= MAX_RESPONSE_CHARS);
             assert!(utf16_len(&json_stringify_pretty(&value)) > MAX_RESPONSE_CHARS);
-            assert_eq!(response_text(Some(&value)), compact);
+            assert_eq!(response_text(Some(&value)).unwrap(), compact);
         }
     }
 
@@ -1487,6 +1515,51 @@ mod tests {
         }
 
         // Rust port: extra tests (not in mcp.test.ts)
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_bigint_result_is_an_error_with_v8s_message() {
+            let (client, _served) = wrapped_client(create_upstream_server(vec![])).await;
+
+            let result = call_code(&client, "async () => 10n").await;
+
+            assert_eq!(
+                call_text(&result),
+                "Error: Do not know how to serialize a BigInt"
+            );
+            assert_eq!(result.is_error, Some(true));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_nested_bigint_result_is_the_same_error() {
+            let (client, _served) = wrapped_client(create_upstream_server(vec![])).await;
+
+            let result = call_code(&client, "async () => ({ a: [1, { n: 10n }] })").await;
+
+            assert_eq!(
+                call_text(&result),
+                "Error: Do not know how to serialize a BigInt"
+            );
+            assert_eq!(result.is_error, Some(true));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_uint8array_result_is_its_index_keyed_bytes() {
+            let (client, _served) = wrapped_client(create_upstream_server(vec![])).await;
+
+            let result = call_code(&client, "async () => new Uint8Array([1, 2])").await;
+
+            assert_eq!(call_text(&result), "{\n  \"0\": 1,\n  \"1\": 2\n}");
+            assert_ne!(result.is_error, Some(true));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_arraybuffer_result_is_an_empty_object() {
+            let (client, _served) = wrapped_client(create_upstream_server(vec![])).await;
+
+            let result = call_code(&client, "async () => new Uint8Array([1, 2]).buffer").await;
+
+            assert_eq!(call_text(&result), "{}");
+        }
 
         #[tokio::test]
         async fn a_missing_or_non_string_code_is_an_invalid_params_error() {

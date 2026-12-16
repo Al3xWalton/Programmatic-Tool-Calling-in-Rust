@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
-use crate::codec::decode_bigint;
+use crate::codec::json_view;
 use crate::connectors::types::Replay;
 use crate::connectors::{
     CodemodeConnector, ConnectorDescription, ExecutionEndStatus, PassEndStatus, ToolAnnotations,
@@ -1339,23 +1339,18 @@ fn to_model_output(output: &Value) -> ModelOutput {
 }
 
 // Rust port: `JSON.stringify` with a replacer that turns a BigInt into its
-// digits. A `Value` is already JSON; only the BigInt envelope needs mapping,
-// at any depth. The TypeScript's `catch` (`{ error: "Result could not be
-// serialized for the model: <message>" }`) has no Rust trigger: a `Value`
-// holds no cycle and no unserializable member.
+// digits. A `Value` is already JSON; `json_view` maps the BigInt envelope to
+// its digits at any depth, and shows a `Uint8Array` as an index-keyed object
+// and an `ArrayBuffer` as `{}`, as `JSON.stringify` does for the real values.
+// A `Value` holds no cycle, and a BigInt has a replacer here, so `json_view`
+// cannot fail; the TypeScript's `catch` mapping to `{ error }` is kept anyway.
 fn to_json_value(value: &Value) -> Value {
-    if let Some(digits) = decode_bigint(value) {
-        return Value::String(digits.to_string());
-    }
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(to_json_value).collect()),
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .map(|(key, v)| (key.clone(), to_json_value(v)))
-                .collect(),
-        ),
-        other => other.clone(),
+    let digits = |digits: &str| Value::String(digits.to_string());
+    match json_view(value, Some(&digits)) {
+        Ok(view) => view,
+        Err(message) => json!({
+            "error": format!("Result could not be serialized for the model: {message}")
+        }),
     }
 }
 
@@ -3138,6 +3133,21 @@ mod tests {
             assert_eq!(
                 CodemodeTool::to_model_output(&encode_bigint("10")).value,
                 json!("10")
+            );
+        }
+
+        #[test]
+        fn shows_binary_envelopes_as_json_stringify_shows_the_values() {
+            use crate::codec::{BinaryKind, encode_codemode_value};
+            let output = json!({"status": "completed", "result": {
+                "bytes": encode_codemode_value(BinaryKind::Uint8Array, &[1, 2]),
+                "buffer": encode_codemode_value(BinaryKind::ArrayBuffer, &[1, 2]),
+                "big": [encode_bigint("7")],
+            }});
+            let model = CodemodeTool::to_model_output(&output);
+            assert_eq!(
+                model.value["result"],
+                json!({"bytes": {"0": 1, "1": 2}, "buffer": {}, "big": ["7"]})
             );
         }
 

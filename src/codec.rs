@@ -138,6 +138,63 @@ pub fn parse_for_codemode(json: &str) -> Result<Value, String> {
     serde_json::from_str(json).map_err(|e| e.to_string())
 }
 
+/// V8's message for `JSON.stringify` on a BigInt.
+pub const BIGINT_SERIALIZE_ERROR: &str = "Do not know how to serialize a BigInt";
+
+/// What `JSON.stringify` would see for the host value behind the envelopes in
+/// `value`. A `Uint8Array` envelope is the index-keyed object of its bytes
+/// (`{"0":1,"1":2}`), an `ArrayBuffer` is `{}`, and a BigInt envelope is
+/// `on_bigint`'s result, or an error with V8's message when there is none (as
+/// with a bare `JSON.stringify`, which throws on a BigInt).
+// Rust port: in Code Mode the host holds a real `Uint8Array`, `ArrayBuffer`
+// or `BigInt` (Workers RPC structured-clones the sandbox's result), and
+// `JSON.stringify` of it gives the values above. Here they stay in their
+// envelopes, so this maps them. An `ArrayBufferView` envelope also becomes the
+// index-keyed bytes: the view's element type is lost (Code Mode would keep,
+// say, an `Int16Array`, and list its elements, not its bytes).
+pub fn json_view(
+    value: &Value,
+    on_bigint: Option<&dyn Fn(&str) -> Value>,
+) -> Result<Value, String> {
+    if let Some(digits) = decode_bigint(value) {
+        return match on_bigint {
+            Some(replace) => Ok(replace(digits)),
+            None => Err(BIGINT_SERIALIZE_ERROR.to_string()),
+        };
+    }
+    // An envelope whose base64 doesn't decode is not one a sandbox made.
+    // Rust port: in Code Mode the host holds a real `Uint8Array` here, so an
+    // undecodable envelope can only be an object a script built by hand, and
+    // `JSON.stringify` prints that object as it is. So it falls through and is
+    // kept, recursed into like any other object.
+    if let Ok(Some(binary)) = decode_codemode_value(value) {
+        return Ok(match binary.kind {
+            BinaryKind::ArrayBuffer => Value::Object(Map::new()),
+            _ => Value::Object(
+                binary
+                    .bytes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, byte)| (i.to_string(), Value::from(*byte)))
+                    .collect(),
+            ),
+        });
+    }
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(|item| json_view(item, on_bigint))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(object) => object
+            .iter()
+            .map(|(key, v)| json_view(v, on_bigint).map(|v| (key.clone(), v)))
+            .collect::<Result<Map<_, _>, _>>()
+            .map(Value::Object),
+        other => Ok(other.clone()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage codec: binary + bigint, for the runtime's SQLite columns.
 // ---------------------------------------------------------------------------
@@ -235,6 +292,64 @@ mod tests {
     }
 
     // Rust port: extra tests (not in codec.test.ts)
+
+    mod json_view_of_envelopes {
+        use super::*;
+
+        #[test]
+        fn a_uint8array_is_its_index_keyed_bytes() {
+            let value = json!({"a": [encode_codemode_value(BinaryKind::Uint8Array, &[1, 2, 255])]});
+            assert_eq!(
+                json_view(&value, None).unwrap(),
+                json!({"a": [{"0": 1, "1": 2, "2": 255}]})
+            );
+        }
+
+        #[test]
+        fn an_empty_uint8array_and_an_arraybuffer_are_empty_objects() {
+            let empty = encode_codemode_value(BinaryKind::Uint8Array, &[]);
+            let buffer = encode_codemode_value(BinaryKind::ArrayBuffer, &[1, 2]);
+            assert_eq!(json_view(&empty, None).unwrap(), json!({}));
+            assert_eq!(json_view(&buffer, None).unwrap(), json!({}));
+        }
+
+        #[test]
+        fn an_arraybufferview_is_its_index_keyed_bytes() {
+            let view = encode_codemode_value(BinaryKind::ArrayBufferView, &[9, 8]);
+            assert_eq!(json_view(&view, None).unwrap(), json!({"0": 9, "1": 8}));
+        }
+
+        #[test]
+        fn a_bigint_is_an_error_with_v8s_message_without_a_replacer() {
+            let value = json!([1, {"n": encode_bigint("10")}]);
+            assert_eq!(
+                json_view(&value, None),
+                Err("Do not know how to serialize a BigInt".to_string())
+            );
+        }
+
+        #[test]
+        fn a_bigint_is_the_replacers_result_with_one() {
+            let digits = |d: &str| Value::String(d.to_string());
+            let value = json!([1, {"n": encode_bigint("10")}]);
+            assert_eq!(
+                json_view(&value, Some(&digits)).unwrap(),
+                json!([1, {"n": "10"}])
+            );
+        }
+
+        #[test]
+        fn an_envelope_shaped_object_with_invalid_base64_is_kept() {
+            let value = json!({"a": {"__codemode_binary_v1__": "Uint8Array", "data": "a"}});
+            assert_eq!(json_view(&value, None).unwrap(), value);
+        }
+
+        #[test]
+        fn plain_values_pass_through() {
+            let value = json!({"a": [1, "x", null, true], "b": {"c": 1.5}});
+            assert_eq!(json_view(&value, None).unwrap(), value);
+        }
+    }
 
     #[test]
     fn btoa_known_inputs() {

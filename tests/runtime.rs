@@ -1812,6 +1812,38 @@ mod codemode_durable_runtime_e2e {
                 .all(|(_, status)| *status == ExecutionEndStatus::Completed)
         );
     }
+
+    // Rust port: extra tests (not in runtime.test.ts)
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completes_with_a_bigint_result_and_shows_the_model_its_digits() {
+        let h = host();
+        let out = h.run("async () => 10n", RunOptions::default()).await;
+
+        let output = serde_json::to_value(&out).expect("serialize the output");
+        assert_eq!(output["status"], "completed");
+        assert_eq!(output["result"], ptc::codec::encode_bigint("10"));
+        let model = ptc::proxy_tool::CodemodeTool::to_model_output(&output);
+        assert_eq!(model.value["result"], json!("10"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shows_the_model_a_binary_result_as_json_stringify_does() {
+        let h = host();
+        let out = h
+            .run(
+                "async () => ({ b: new Uint8Array([1, 2]), buf: new ArrayBuffer(2), n: [3n] })",
+                RunOptions::default(),
+            )
+            .await;
+
+        let output = serde_json::to_value(&out).expect("serialize the output");
+        let model = ptc::proxy_tool::CodemodeTool::to_model_output(&output);
+        assert_eq!(
+            model.value["result"],
+            json!({"b": {"0": 1, "1": 2}, "buf": {}, "n": ["3"]})
+        );
+    }
 }
 
 // Rust port: the stand-in for `evictDurableObject(stub)` is `Host::evict`. It

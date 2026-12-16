@@ -488,8 +488,20 @@ const STRUCTURED_CLONE: &str = r##"
 // Rust port: the sandbox codec's own `__stringifyForCodemode` and
 // `__parseForCodemode`, without making them globals. They carry values between
 // the host and the sandbox: binary values travel as codec envelopes.
-const CODEC_FUNCTIONS: &str =
-    "return { stringify: __stringifyForCodemode, parse: __parseForCodemode };";
+// `stringifyResult` carries the final result only: it also encodes a BigInt as
+// the storage codec's BigInt envelope, because Workers RPC structured-clones a
+// BigInt to the host intact, where `JSON.stringify` would throw. Tool-call
+// arguments keep `stringify`, which throws on a BigInt as Code Mode's does.
+const CODEC_FUNCTIONS: &str = r#"
+    const __CODEMODE_BIGINT_TAG = "__codemode_bigint_v1__";
+    function __stringifyResult(value) {
+      return JSON.stringify(value, (_key, nested) =>
+        typeof nested === "bigint"
+          ? { [__CODEMODE_BIGINT_TAG]: nested.toString() }
+          : __encodeCodemodeValue(nested));
+    }
+    return { stringify: __stringifyForCodemode, parse: __parseForCodemode, stringifyResult: __stringifyResult };
+"#;
 
 // Rust port: the Rust side of `DynamicWorkerExecutorOptions`. `loader`
 // (the Worker Loader binding) has no counterpart: the sandbox is an embedded
@@ -983,6 +995,7 @@ async fn evaluate_in<'js>(
         .map_err(caught_message)?;
     let stringify: Function = codec.get("stringify").map_err(setup)?;
     let parse: Function = codec.get("parse").map_err(setup)?;
+    let stringify_result: Function = codec.get("stringifyResult").map_err(setup)?;
 
     // `__dispatchers`: one `{ call(name, argsJson) }` per provider.
     let dispatcher_objects = Object::new(ctx.clone()).map_err(setup)?;
@@ -1121,9 +1134,13 @@ async fn evaluate_in<'js>(
     // Rust port: Workers RPC structured-clones the result back to the host;
     // here it travels as JSON, so a value JSON can't hold comes back as JSON
     // would print it (`NaN` as `null`, a function dropped). Binary values are
-    // encoded as codec envelopes, as `SANDBOX_CODEC` does for tool calls.
+    // encoded as codec envelopes, as `SANDBOX_CODEC` does for tool calls, and
+    // a BigInt as the storage codec's BigInt envelope (see `CODEC_FUNCTIONS`).
     let result: JsValue = response.get("result").map_err(setup)?;
-    let result = match stringify.call::<_, Option<String>>((result,)).catch(ctx) {
+    let result = match stringify_result
+        .call::<_, Option<String>>((result,))
+        .catch(ctx)
+    {
         Ok(None) => None,
         Ok(Some(json)) => Some(serde_json::from_str(&json).map_err(|err| err.to_string())?),
         Err(err) => {
@@ -2387,6 +2404,41 @@ mod tests {
             executor()
                 .execute(code, vec![codemode_provider(vec![])], None)
                 .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_bigint_result_comes_back_as_the_storage_bigint_envelope() {
+            let result = run("async () => 10n").await;
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(crate::codec::encode_bigint("10")));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_nested_bigint_result_is_an_envelope_at_any_depth() {
+            let result =
+                run("async () => ({ a: [1, { n: -(2n ** 70n) }], b: new Uint8Array([1]) })").await;
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.result,
+                Some(json!({
+                    "a": [1, { "n": crate::codec::encode_bigint("-1180591620717411303424") }],
+                    "b": { "__codemode_binary_v1__": "Uint8Array", "data": "AQ==" },
+                }))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_bigint_in_tool_arguments_still_fails() {
+            let (add, _calls) = spy(|_| Ok(json!(1)));
+            let result = executor()
+                .execute(
+                    "async () => await codemode.add(10n)",
+                    vec![codemode_provider(vec![("add", add)])],
+                    None,
+                )
+                .await;
+            assert_eq!(result.result, None);
+            assert!(result.error.is_some());
         }
 
         #[tokio::test(flavor = "multi_thread")]
