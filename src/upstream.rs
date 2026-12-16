@@ -11,13 +11,13 @@
 //! `code_mcp_server` then sanitizes each name, so scripts see
 //! `codemode.<server>_<tool>(...)`. Messages for people keep the config name.
 //!
-//! A stdio server's stderr is inherited, so it appears on ptc's own stderr
-//! (never stdout, which belongs to the protocol) and a failed start explains
-//! itself there.
+//! A stdio server's stderr is piped: every line is forwarded to ptc's own
+//! stderr (never stdout, which belongs to the protocol), and the last few are
+//! kept so that a server left out says why in ptc's own line.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +30,8 @@ use rmcp::service::{ClientInitializeError, RequestContext, RunningService, Servi
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, RoleServer, ServiceExt};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::watch;
 
 use ptc::connectors::ConnectorTool;
 use ptc::connectors::{
@@ -44,7 +46,101 @@ use crate::config::{ServerConfig, script_name};
 /// How long one server may take to start and list its tools.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Stderr lines kept per stdio server, for explaining why it was left out.
+const STDERR_KEPT: usize = 5;
+/// Stderr lines shown in a left-out reason.
+const STDERR_SHOWN: usize = 3;
+/// Characters kept of each stderr line shown.
+const STDERR_LINE_CHARS: usize = 200;
+/// How long to wait for a dead server's last stderr lines to arrive.
+const STDERR_SETTLE: Duration = Duration::from_millis(500);
+
 type Client = RunningService<RoleClient, ()>;
+
+/// The last lines a stdio server wrote to stderr, kept while it runs.
+#[derive(Clone)]
+struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    /// Turns true when the stream ends.
+    closed: watch::Receiver<bool>,
+    closed_tx: Arc<watch::Sender<bool>>,
+}
+
+impl StderrTail {
+    fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            lines: Arc::default(),
+            closed: rx,
+            closed_tx: Arc::new(tx),
+        }
+    }
+
+    /// Keeps `line`, dropping the oldest when full.
+    fn push(&self, line: String) {
+        if let Ok(mut lines) = self.lines.lock() {
+            if lines.len() == STDERR_KEPT {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        }
+    }
+
+    /// Reads `stderr` for the child's whole life, so it never blocks on a
+    /// full pipe. Every line is forwarded to ptc's stderr as it arrives.
+    fn spawn_reader(&self, stderr: tokio::process::ChildStderr) {
+        let tail = self.clone();
+        tokio::spawn(async move {
+            // Raw bytes per line, so output that isn't UTF-8 never ends the
+            // loop: the pipe stays drained until EOF or a real I/O error.
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let text = String::from_utf8_lossy(&buf);
+                        let line = text.trim_end_matches(['\n', '\r']).to_string();
+                        eprintln!("{line}");
+                        tail.push(line);
+                    }
+                }
+            }
+            let _ = tail.closed_tx.send(true);
+        });
+    }
+
+    /// The reason's stderr suffix: the last few lines, redacted and cut
+    /// short, or empty. Waits briefly for lines still in flight when the
+    /// server has just died.
+    async fn explain(&self) -> String {
+        let mut closed = self.closed.clone();
+        let _ = tokio::time::timeout(STDERR_SETTLE, closed.wait_for(|c| *c)).await;
+        let lines: Vec<String> = self
+            .lines
+            .lock()
+            .map(|l| l.iter().cloned().collect())
+            .unwrap_or_default();
+        stderr_reason(&lines)
+    }
+}
+
+/// `"; its stderr said: a | b"` for the last non-empty `lines`, each redacted
+/// and cut short; empty when there are none.
+fn stderr_reason(lines: &[String]) -> String {
+    let nonblank: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+    let first = nonblank.len().saturating_sub(STDERR_SHOWN);
+    let shown: Vec<String> = nonblank[first..]
+        .iter()
+        .map(|l| redact(l.trim()).chars().take(STDERR_LINE_CHARS).collect())
+        .collect();
+    if shown.is_empty() {
+        String::new()
+    } else {
+        format!("; its stderr said: {}", shown.join(" | "))
+    }
+}
 
 /// Every connected upstream server, served as one.
 pub struct Hub {
@@ -62,8 +158,19 @@ impl Hub {
     /// `requires_approval` names is left out, so scripts can't see or call it.
     /// A server whose `requires_approval` names a tool it doesn't list is left
     /// out whole: a typo must not leave the real tool ungated.
+    #[cfg(test)]
     pub async fn new(
         clients: Vec<(String, Client)>,
+        servers: &BTreeMap<String, ServerConfig>,
+    ) -> Self {
+        Self::with_tails(clients, &HashMap::new(), servers).await
+    }
+
+    /// [`Hub::new`], with each stdio server's stderr tail for explaining a
+    /// failed listing.
+    async fn with_tails(
+        clients: Vec<(String, Client)>,
+        tails: &HashMap<String, StderrTail>,
         servers: &BTreeMap<String, ServerConfig>,
     ) -> Self {
         let mut hub = Hub {
@@ -71,7 +178,7 @@ impl Hub {
             tools: Vec::new(),
         };
         for (name, client) in sorted(clients) {
-            if let Some(tools) = list_tools(&name, &client).await {
+            if let Some(tools) = list_tools(&name, &client, tails.get(&name)).await {
                 let script = script_name(&name);
                 let wanted = approval_names(servers, &name);
                 let listed: Vec<&str> = tools.iter().map(|t| &*t.name).collect();
@@ -94,7 +201,8 @@ impl Hub {
     /// Connects every server at once. Each one that fails is reported on
     /// stderr in one line and left out; the rest carry on.
     pub async fn connect(servers: &BTreeMap<String, ServerConfig>) -> Self {
-        Self::new(connect_clients(servers).await, servers).await
+        let (clients, tails) = connect_clients(servers).await;
+        Self::with_tails(clients, &tails, servers).await
     }
 
     /// How many servers are connected.
@@ -105,26 +213,40 @@ impl Hub {
 
 /// Connects every server at once. Each one that fails is reported on stderr
 /// in one line and left out; the rest carry on.
-async fn connect_clients(servers: &BTreeMap<String, ServerConfig>) -> Vec<(String, Client)> {
+async fn connect_clients(
+    servers: &BTreeMap<String, ServerConfig>,
+) -> (Vec<(String, Client)>, HashMap<String, StderrTail>) {
     let mut set = tokio::task::JoinSet::new();
     for (name, cfg) in servers {
         let (name, cfg) = (name.clone(), cfg.clone());
         set.spawn(async move {
-            let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&cfg))
+            let tail = StderrTail::new();
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&cfg, &tail))
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs())));
-            (name, result)
+            let result = match result {
+                Ok(client) => Ok(client),
+                Err(e) if cfg.url.is_none() && cfg.command.is_some() => {
+                    Err(anyhow!("{e:#}{}", tail.explain().await))
+                }
+                Err(e) => Err(e),
+            };
+            (name, result, tail)
         });
     }
     let mut clients = Vec::new();
+    let mut tails = HashMap::new();
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((name, Ok(client))) => clients.push((name, client)),
-            Ok((name, Err(e))) => eprintln!("ptc: server \"{name}\" left out: {e:#}"),
+            Ok((name, Ok(client), tail)) => {
+                tails.insert(name.clone(), tail);
+                clients.push((name, client));
+            }
+            Ok((name, Err(e), _)) => eprintln!("ptc: server \"{name}\" left out: {e:#}"),
             Err(e) => eprintln!("ptc: a server task failed: {e}"),
         }
     }
-    clients
+    (clients, tails)
 }
 
 /// Clients in server-name order, so listings don't depend on connect timing.
@@ -133,13 +255,18 @@ fn sorted(mut clients: Vec<(String, Client)>) -> Vec<(String, Client)> {
     clients
 }
 
-/// Lists a server's tools. A failed listing is reported on stderr and the
-/// server is left out (`None`).
-async fn list_tools(name: &str, client: &Client) -> Option<Vec<Tool>> {
+/// Lists a server's tools. A failed listing is reported on stderr, with the
+/// server's own last stderr lines if it has any, and the server is left out
+/// (`None`).
+async fn list_tools(name: &str, client: &Client, tail: Option<&StderrTail>) -> Option<Vec<Tool>> {
     match client.list_all_tools().await {
         Ok(tools) => Some(tools),
         Err(e) => {
-            eprintln!("ptc: server \"{name}\" left out: listing its tools failed: {e}");
+            let why = match tail {
+                Some(tail) => tail.explain().await,
+                None => String::new(),
+            };
+            eprintln!("ptc: server \"{name}\" left out: listing its tools failed: {e}{why}");
             None
         }
     }
@@ -156,8 +283,8 @@ pub struct UpstreamConnection {
 
 impl UpstreamConnection {
     /// `None` (after a stderr line) when the server's listing fails.
-    async fn new(name: String, client: Client) -> Option<Self> {
-        let tools = list_tools(&name, &client).await?;
+    async fn new(name: String, client: Client, tail: Option<&StderrTail>) -> Option<Self> {
+        let tools = list_tools(&name, &client, tail).await?;
         let instructions = client
             .peer_info()
             .and_then(|info| info.instructions.clone());
@@ -252,14 +379,17 @@ pub async fn connect_connectors(
     servers: &BTreeMap<String, ServerConfig>,
 ) -> Vec<Arc<dyn CodemodeConnector>> {
     let mut connectors: Vec<Arc<dyn CodemodeConnector>> = Vec::new();
-    for (name, client) in sorted(connect_clients(servers).await) {
+    let (clients, tails) = connect_clients(servers).await;
+    for (name, client) in sorted(clients) {
         if script_name(&name) == RESERVED_NAME {
             eprintln!(
                 "ptc: server \"{name}\" left out: \"{RESERVED_NAME}\" is reserved by Code Mode in --durable mode; rename it in the config"
             );
             continue;
         }
-        if let Some(connection) = UpstreamConnection::new(name.clone(), client).await {
+        if let Some(connection) =
+            UpstreamConnection::new(name.clone(), client, tails.get(&name)).await
+        {
             let listed: Vec<&str> = connection.tools.iter().map(|t| t.name.as_str()).collect();
             let wanted = approval_names(servers, &name);
             if report_unknown(&name, wanted, &listed) {
@@ -314,7 +444,7 @@ fn unknown_tools<'a>(wanted: &'a [String], listed: &[&str]) -> Vec<&'a str> {
 const RESERVED_NAME: &str = "codemode";
 
 /// Starts or reaches one server and completes the MCP handshake.
-async fn open(cfg: &ServerConfig) -> Result<Client> {
+async fn open(cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
     if let Some(url) = &cfg.url {
         let mut headers = HashMap::new();
         for (k, v) in &cfg.headers {
@@ -336,10 +466,13 @@ async fn open(cfg: &ServerConfig) -> Result<Client> {
                 c.current_dir(dir);
             }
         });
-        let (transport, _) = TokioChildProcess::builder(cmd)
-            .stderr(Stdio::inherit())
+        let (transport, stderr) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("starting {command}"))?;
+        if let Some(stderr) = stderr {
+            tail.spawn_reader(stderr);
+        }
         ().serve(transport).await.map_err(init_error)
     } else {
         bail!("needs either `command` or `url`")
@@ -409,6 +542,77 @@ impl ServerHandler for Hub {
             )),
         }
     }
+}
+
+/// Hides secrets in text from a server before it reaches the model: bearer
+/// tokens, values after `token=`, `key=`, `secret=` and `password=`, `sk-` and
+/// `ghp_` tokens, and any run of 24 or more letters and digits mixing both.
+/// Ordinary words, paths and URLs stay readable.
+fn redact(text: &str) -> String {
+    const HIDDEN: &str = "[redacted]";
+    let is_value_end = |c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';');
+
+    // Pass 1: `Bearer <x>` and `name=<value>`; both hide the text after a marker.
+    let mut out = String::new();
+    let mut rest = text;
+    'scan: while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let hit = ["bearer ", "token=", "key=", "secret=", "password="]
+            .iter()
+            .filter_map(|m| lower.find(m).map(|at| (at, m.len())))
+            .min();
+        let Some((at, len)) = hit else {
+            out.push_str(rest);
+            break 'scan;
+        };
+        let after = &rest[at + len..];
+        let skip = after.find(is_value_end).unwrap_or(after.len());
+        out.push_str(&rest[..at + len]);
+        if skip > 0 {
+            out.push_str(HIDDEN);
+        }
+        rest = &after[skip..];
+    }
+
+    // Pass 2: `sk-` / `ghp_` tokens and long mixed letter-digit runs.
+    let long_mixed = |run: &str| {
+        run.len() >= 24
+            && run.chars().any(|c| c.is_ascii_digit())
+            && run.chars().any(|c| c.is_ascii_alphabetic())
+    };
+    let mut result = String::new();
+    let mut word = String::new();
+    // A trailing space flushes the last word.
+    for c in out.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            word.push(c);
+            continue;
+        }
+        let prefixed = ["sk-", "ghp_"]
+            .iter()
+            .any(|p| word.starts_with(p) && word.len() >= p.len() + 10);
+        if prefixed {
+            result.push_str(HIDDEN);
+        } else {
+            let mut run = String::new();
+            for w in word.chars().chain(std::iter::once('-')) {
+                if w.is_ascii_alphanumeric() {
+                    run.push(w);
+                    continue;
+                }
+                result.push_str(if long_mixed(&run) { HIDDEN } else { &run });
+                run.clear();
+                result.push(w);
+            }
+            // Drop the `-` that flushed the last run.
+            result.pop();
+        }
+        word.clear();
+        result.push(c);
+    }
+    // Drop the flushing space.
+    result.pop();
+    result
 }
 
 #[cfg(test)]
@@ -647,5 +851,92 @@ mod tests {
             parsed,
             json!([{"from": "alpha", "x": 1}, {"from": "beta", "x": 2}])
         );
+    }
+
+    #[test]
+    fn stderr_reason_keeps_the_last_nonblank_lines() {
+        let lines: Vec<String> = ["one", "", "two", "three", "  ", "four", "five"]
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert_eq!(
+            stderr_reason(&lines),
+            "; its stderr said: three | four | five"
+        );
+        assert_eq!(stderr_reason(&[]), "");
+        assert_eq!(stderr_reason(&["  ".to_string()]), "");
+    }
+
+    #[test]
+    fn stderr_reason_cuts_long_lines_and_redacts() {
+        let long = "x".repeat(STDERR_LINE_CHARS + 50);
+        let reason = stderr_reason(&[long, "Authorization: Bearer abc.def".to_string()]);
+        let (first, second) = reason
+            .trim_start_matches("; its stderr said: ")
+            .split_once(" | ")
+            .expect("two lines");
+        assert_eq!(first.chars().count(), STDERR_LINE_CHARS);
+        assert_eq!(second, "Authorization: Bearer [redacted]");
+    }
+
+    #[test]
+    fn tail_keeps_only_the_newest_lines() {
+        let tail = StderrTail::new();
+        for i in 0..STDERR_KEPT + 3 {
+            tail.push(format!("line {i}"));
+        }
+        let lines = tail.lines.lock().expect("lock");
+        assert_eq!(lines.len(), STDERR_KEPT);
+        assert_eq!(lines.front().map(String::as_str), Some("line 3"));
+    }
+
+    /// A stdio server that writes to stderr and exits is left out with its
+    /// own words in the reason.
+    #[tokio::test]
+    async fn left_out_reason_carries_the_servers_stderr() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "t".to_string(),
+            ServerConfig {
+                command: Some("sh".to_string()),
+                args: vec![
+                    "-c".to_string(),
+                    "echo 'sign-in expired' >&2; exit 1".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        let tail = StderrTail::new();
+        let err = open(&servers["t"], &tail)
+            .await
+            .map(|_| ())
+            .expect_err("sh is not an MCP server");
+        let reason = format!("{err:#}{}", tail.explain().await);
+        assert!(
+            reason.contains("; its stderr said: sign-in expired"),
+            "{reason}"
+        );
+    }
+
+    /// Stderr that isn't UTF-8 must not stop the reader: a later normal line
+    /// still reaches the reason.
+    #[tokio::test]
+    async fn non_utf8_stderr_does_not_stop_the_reader() {
+        let cfg = ServerConfig {
+            command: Some("sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "printf '\\377\\376 bad\\n' >&2; sleep 0.2; echo 'sign-in expired' >&2; exit 1"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        let tail = StderrTail::new();
+        let err = open(&cfg, &tail)
+            .await
+            .map(|_| ())
+            .expect_err("sh is not an MCP server");
+        let reason = format!("{err:#}{}", tail.explain().await);
+        assert!(reason.contains("sign-in expired"), "{reason}");
     }
 }

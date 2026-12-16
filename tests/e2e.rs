@@ -835,3 +835,34 @@ fn update_rejects_apply_with_json_before_running_git() {
         "ptc: --apply prints progress, not JSON; run it without --json"
     );
 }
+
+/// A server that says why it died on stderr is left out with those words in
+/// ptc's own line; a healthy server beside it is not affected.
+#[test]
+fn a_failed_server_says_why_in_the_left_out_line() {
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-left-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let _guard = TempDir(dir.clone());
+    let config = dir.join("config.toml");
+    let servers = format!(
+        "{}\n[servers.broken]\ncommand = \"sh\"\nargs = [\"-c\", \"echo 'demo: sign-in expired, run demo login' >&2; exit 1\"]\n",
+        demo_config()
+    );
+    std::fs::write(&config, servers).expect("config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["serve", "--config"])
+        .arg(&config)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run ptc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("ptc: server \"broken\" left out:"))
+        .unwrap_or_else(|| panic!("no left-out line: {stderr}"));
+    assert!(
+        line.contains("; its stderr said: demo: sign-in expired, run demo login"),
+        "{line}"
+    );
+    assert!(!stderr.contains("server \"demo\" left out"), "{stderr}");
+}

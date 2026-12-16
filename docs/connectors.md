@@ -417,7 +417,7 @@ headers = { Authorization = "Bearer <token>" }
 
 Set exactly one of `command` and `url`. The name after `servers.` is sanitized into a JavaScript identifier for scripts (`aws-mcp` becomes `aws_mcp`; ptc notes the change on stderr, and if two names sanitize alike the first by name order is kept). In `--durable` mode the result can't be `codemode`.
 
-An entry that is wrong is skipped, with one line on stderr, and the rest carry on. That covers a bad name, both or neither of `command` and `url`, a server that fails to start or list its tools, and a misspelt or unknown `requires_approval` (see [approvals](approvals.md)). A config file that isn't valid TOML, or has a wrongly typed value under `[servers]`, is different: it stops `ptc serve` with an error that names the line.
+An entry that is wrong is skipped, with one line on stderr, and the rest carry on. That covers a bad name, both or neither of `command` and `url`, a server that fails to start or list its tools (a stdio server's last stderr lines, with secrets hidden, are added to that line so it says why), and a misspelt or unknown `requires_approval` (see [approvals](approvals.md)). A config file that isn't valid TOML, or has a wrongly typed value under `[servers]`, is different: it stops `ptc serve` with an error that names the line.
 
 What the script sees depends on the mode:
 
