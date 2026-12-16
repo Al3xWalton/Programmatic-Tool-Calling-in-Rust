@@ -1,0 +1,15 @@
+ptc is a Rust port of Cloudflare's Code Mode, the @cloudflare/codemode
+package, version 0.5.9.
+
+Source: https://github.com/cloudflare/agents
+  directory: packages/codemode
+  tag:       @cloudflare/codemode@0.5.9
+  commit:    4d40001ad511419974e28b040f2b36bc5c5dda41
+
+Code Mode is Copyright (c) 2025 Cloudflare, Inc., under the MIT
+licence. Its notice is kept in LICENSE.
+
+Each ported Rust module names the TypeScript file it was ported from
+in its first line.
+
+ptc is not affiliated with or endorsed by Cloudflare.
