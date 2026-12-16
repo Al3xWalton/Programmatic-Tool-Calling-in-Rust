@@ -6,7 +6,10 @@
 //! first line of stdout. The MCP endpoint is `<base>/mcp`.
 //!
 //! Options: `--expires-in <secs>` (access token lifetime, default 3600) and
-//! `--reject-refresh` (answer every refresh with `invalid_grant`).
+//! `--reject-refresh` (answer every refresh with `invalid_grant`),
+//! `--require-header NAME=VALUE` (answer 400 to an authorized `/mcp` request
+//! without it), and `--redirect-mcp-to URL` (answer an authorized `/mcp`
+//! request with a 307 to URL).
 //!
 //! It serves protected-resource metadata, authorization-server metadata (S256,
 //! no client secret, `iss` in the redirect), `/register`, `/authorize` (which
@@ -96,6 +99,8 @@ struct Shared {
     base: String,
     expires_in: u64,
     reject_refresh: bool,
+    require_header: Option<(String, String)>,
+    redirect_mcp_to: Option<String>,
     state: Mutex<State>,
 }
 
@@ -376,6 +381,25 @@ where
                     .is_some_and(|until| *until > Instant::now())
             });
             if live {
+                if let Some(to) = &shared.redirect_mcp_to {
+                    return Ok(Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header("location", to)
+                        .body(Full::new(Bytes::new()).map_err(|n| match n {}).boxed())
+                        .unwrap());
+                }
+                if let Some((name, value)) = &shared.require_header {
+                    let seen = req
+                        .headers()
+                        .get(name.as_str())
+                        .and_then(|v| v.to_str().ok());
+                    if seen != Some(value.as_str()) {
+                        return Ok(json_reply(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": "missing the required header"}),
+                        ));
+                    }
+                }
                 return mcp.call(req).await;
             }
             challenge(&shared)
@@ -389,6 +413,8 @@ where
 async fn main() -> anyhow::Result<()> {
     let mut expires_in = 3600;
     let mut reject_refresh = false;
+    let mut require_header = None;
+    let mut redirect_mcp_to = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -399,6 +425,14 @@ async fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--expires-in needs a number of seconds"))?;
             }
             "--reject-refresh" => reject_refresh = true,
+            "--require-header" => {
+                let pair = args.next().unwrap_or_default();
+                let (name, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--require-header needs NAME=VALUE"))?;
+                require_header = Some((name.to_ascii_lowercase(), value.to_string()));
+            }
+            "--redirect-mcp-to" => redirect_mcp_to = args.next(),
             other => anyhow::bail!("unknown option {other}"),
         }
     }
@@ -409,6 +443,8 @@ async fn main() -> anyhow::Result<()> {
         base,
         expires_in,
         reject_refresh,
+        require_header,
+        redirect_mcp_to,
         state: Mutex::new(State::default()),
     });
     let mcp = TowerToHyperService::new(StreamableHttpService::new(

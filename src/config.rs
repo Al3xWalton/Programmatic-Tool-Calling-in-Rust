@@ -45,6 +45,10 @@ pub struct ServerConfig {
     /// listed. Plain `ptc serve` has no approvals and ignores it.
     #[serde(default)]
     pub requires_approval: Vec<String>,
+    /// Where this server's stored sign-in lives (`auth/` beside the config
+    /// file). Not read from the file: `parse` sets it.
+    #[serde(skip)]
+    pub auth_dir: Option<PathBuf>,
 }
 
 /// The servers to connect to, plus a message for each entry that was skipped.
@@ -109,7 +113,8 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
     })?;
 
     let mut loaded = Loaded::default();
-    for (name, server) in config.servers {
+    for (name, mut server) in config.servers {
+        server.auth_dir = Some(crate::auth::auth_dir(path));
         if server.disabled {
             continue;
         }

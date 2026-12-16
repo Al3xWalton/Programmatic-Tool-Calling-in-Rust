@@ -233,6 +233,16 @@ fn refuse_symlink(path: &Path) -> Result<()> {
     }
 }
 
+/// A server's error text with control characters (ESC included) removed, so
+/// it can't send terminal escape sequences. Nothing else is cut.
+pub fn plain(error: &impl std::fmt::Display) -> String {
+    error
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
 /// serde_json's error category, for messages that must not quote data.
 trait ClassifyName {
     fn classify_name(&self) -> &'static str;
@@ -379,6 +389,12 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn server_error_text_loses_control_characters_only() {
+        let text = plain(&"bad \u{1b}[31mred\u{7}\r\n thing: {\"error\": \"x y\"}");
+        assert_eq!(text, "bad [31mred thing: {\"error\": \"x y\"}");
     }
 
     #[test]

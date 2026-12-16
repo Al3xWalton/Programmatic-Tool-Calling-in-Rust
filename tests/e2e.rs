@@ -1078,3 +1078,188 @@ async fn auth_login_to_an_unknown_or_command_server_is_a_clear_error() {
     assert!(!ok);
     assert!(err.contains("only `url` servers sign in"), "{err}");
 }
+
+// ---- `ptc serve` with a stored sign-in ----
+
+/// A config with only the fake server as `fake`, plus `extra` TOML lines for
+/// its table.
+fn fake_only_config(name: &str, fake: &FakeOauth, extra: &str) -> (TempDir, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-signed-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let guard = TempDir(dir.clone());
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[servers.fake]\nurl = \"{}/mcp\"\n{extra}\n", fake.base),
+    )
+    .expect("config");
+    (guard, config)
+}
+
+/// A running `ptc serve` and what it has written to stderr.
+struct Served {
+    session: Session,
+    stderr: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Served {
+    async fn stderr_text(&self) -> String {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.stderr.lock().unwrap().clone()
+    }
+}
+
+async fn serve_config(guard: TempDir, config: &std::path::Path, extra: &[&str]) -> Served {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_ptc")).configure(|c| {
+        c.arg("serve").arg("--config").arg(config).args(extra);
+    });
+    let (transport, stderr) = TokioChildProcess::builder(cmd)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ptc");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(stderr) = stderr {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut text = seen.lock().unwrap();
+                text.push_str(&line);
+                text.push('\n');
+            }
+        });
+    }
+    let client = ().serve(transport).await.expect("handshake with ptc");
+    Served {
+        session: Session {
+            client,
+            dir: config.parent().unwrap().to_path_buf(),
+            _dir: guard,
+        },
+        stderr: seen,
+    }
+}
+
+/// Signs in to the fake server, as the user would.
+async fn sign_in(config: &std::path::Path) {
+    let (ok, _, err) = login_fake(config).await;
+    assert!(ok, "login failed: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_calls_a_signed_in_server_in_plain_and_durable_mode() {
+    let fake = start_fake_oauth(&[]).await;
+    let (guard, config) = fake_only_config("modes", &fake, "");
+    sign_in(&config).await;
+    // The first server must not remove the temp dir when it is dropped.
+    let unused = TempDir(PathBuf::from("/nonexistent-never-removed"));
+    let plain = serve_config(unused, &config, &[]).await;
+    let (is_error, text) = run(&plain.session, "async () => await codemode.fake_whoami({})").await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("fake-user"), "{text}");
+    let stderr = plain.stderr_text().await;
+    assert_no_token_text(&format!("{text}{stderr}"));
+    assert!(!stderr.contains("left out"), "{stderr}");
+    drop(plain);
+
+    let db = config.parent().unwrap().join("runtime");
+    let durable = serve_config(
+        guard,
+        &config,
+        &["--durable", "--db-dir", db.to_str().unwrap()],
+    )
+    .await;
+    let (is_error, text) = run(&durable.session, "async () => await fake.whoami({})").await;
+    assert!(!is_error, "{text}\n{}", durable.stderr_text().await);
+    assert!(text.contains("fake-user"), "{text}");
+    assert_no_token_text(&format!("{text}{}", durable.stderr_text().await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_refreshes_an_expired_token_and_the_stored_file_changes() {
+    let fake = start_fake_oauth(&["--expires-in", "5"]).await;
+    let (guard, config) = fake_only_config("refresh", &fake, "");
+    sign_in(&config).await;
+    let file = config.parent().unwrap().join("auth").join("fake.json");
+    let before = std::fs::read(&file).expect("stored sign-in");
+    // Past 5 seconds minus rmcp's refresh margin: the token is due.
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let served = serve_config(guard, &config, &[]).await;
+    let (is_error, text) = run(
+        &served.session,
+        "async () => await codemode.fake_whoami({})",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("fake-user"), "{text}");
+    let after = std::fs::read(&file).expect("stored sign-in");
+    assert_ne!(before, after, "the refresh should have rotated the tokens");
+    assert_no_token_text(&format!("{text}{}", served.stderr_text().await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_leaves_out_a_server_that_was_never_signed_in() {
+    let fake = start_fake_oauth(&[]).await;
+    let (guard, config) = fake_only_config("never", &fake, "");
+    let served = serve_config(guard, &config, &[]).await;
+    let stderr = served.stderr_text().await;
+    assert!(
+        stderr.contains("server \"fake\" left out: needs a sign-in: run `ptc auth login fake`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("config headers"), "{stderr}");
+    assert!(!stderr.contains("doesn't support yet"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_leaves_out_a_server_whose_refresh_is_rejected() {
+    let fake = start_fake_oauth(&["--expires-in", "5", "--reject-refresh"]).await;
+    let (guard, config) = fake_only_config("rejected", &fake, "");
+    sign_in(&config).await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+    let served = serve_config(guard, &config, &[]).await;
+    let stderr = served.stderr_text().await;
+    assert!(
+        stderr.contains(
+            "server \"fake\" left out: its sign-in has expired or was revoked: run `ptc auth login fake`"
+        ),
+        "{stderr}"
+    );
+    assert_no_token_text(&stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_keeps_sending_the_configs_headers_with_the_token() {
+    let fake = start_fake_oauth(&["--require-header", "x-ptc-test=yes"]).await;
+    let (guard, config) = fake_only_config("headers", &fake, "headers = { X-Ptc-Test = \"yes\" }");
+    sign_in(&config).await;
+    let served = serve_config(guard, &config, &[]).await;
+    let (is_error, text) = run(
+        &served.session,
+        "async () => await codemode.fake_whoami({})",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("fake-user"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_origin_redirect_never_receives_the_token() {
+    // Another "host" (a different port) that records whether anyone connects.
+    let other = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = other.local_addr().unwrap().port();
+    let target = format!("http://127.0.0.1:{port}/mcp");
+    let fake = start_fake_oauth(&["--redirect-mcp-to", &target]).await;
+    let (guard, config) = fake_only_config("redirect", &fake, "");
+    sign_in(&config).await;
+    let served = serve_config(guard, &config, &[]).await;
+    let stderr = served.stderr_text().await;
+    assert!(stderr.contains("server \"fake\" left out"), "{stderr}");
+    let connected =
+        tokio::time::timeout(std::time::Duration::from_millis(300), other.accept()).await;
+    assert!(connected.is_err(), "the redirect target was contacted");
+    assert_no_token_text(&stderr);
+}

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::auth::{Store, auth_dir};
+use crate::auth::{Store, auth_dir, plain};
 use crate::config::{self, ServerConfig};
 
 /// How long login waits for the browser to come back.
@@ -121,16 +121,6 @@ pub async fn login(config_flag: Option<PathBuf>, name: &str, no_browser: bool) -
             Err(anyhow!("{name}: sign-in failed: {}", plain(&e)))
         }
     }
-}
-
-/// A server's error text with control characters (ESC included) removed, so
-/// it can't send terminal escape sequences. Nothing else is cut.
-fn plain(error: &impl std::fmt::Display) -> String {
-    error
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
 }
 
 /// Only web addresses are opened: the address comes from server metadata, so
@@ -580,12 +570,6 @@ mod tests {
         assert!(!is_web_url("javascript:alert(1)"));
         assert!(!is_web_url("httpx://example.com"));
         assert!(!open_browser("file:///etc/passwd"));
-    }
-
-    #[test]
-    fn server_error_text_loses_control_characters_only() {
-        let text = plain(&"bad \u{1b}[31mred\u{7}\r\n thing: {\"error\": \"x y\"}");
-        assert_eq!(text, "bad [31mred thing: {\"error\": \"x y\"}");
     }
 
     #[test]

@@ -27,6 +27,7 @@ use rmcp::model::{
     PaginatedRequestParams, ServerCapabilities, ServerConfig as ServerInfoConfig, Tool,
 };
 use rmcp::service::{ClientInitializeError, RequestContext, RunningService, ServiceError};
+use rmcp::transport::auth::{AuthClient, AuthError, AuthorizationManager, OAuthClientConfig};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, RoleServer, ServiceExt};
@@ -41,6 +42,7 @@ use ptc::executor_types::BoxFuture;
 use ptc::sanitize_tool_name;
 use serde_json::Value;
 
+use crate::auth::{Store, plain};
 use crate::config::{ServerConfig, script_name};
 
 /// How long one server may take to start and list its tools.
@@ -221,7 +223,7 @@ async fn connect_clients(
         let (name, cfg) = (name.clone(), cfg.clone());
         set.spawn(async move {
             let tail = StderrTail::new();
-            let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&cfg, &tail))
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, open(&name, &cfg, &tail))
                 .await
                 .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs())));
             let result = match result {
@@ -443,8 +445,9 @@ fn unknown_tools<'a>(wanted: &'a [String], listed: &[&str]) -> Vec<&'a str> {
 /// The one connector name Code Mode's runtime refuses.
 const RESERVED_NAME: &str = "codemode";
 
-/// Starts or reaches one server and completes the MCP handshake.
-async fn open(cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
+/// Starts or reaches one server and completes the MCP handshake. `name` is the
+/// server's key in the config, which also names its stored sign-in.
+async fn open(name: &str, cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
     if let Some(url) = &cfg.url {
         let mut headers = HashMap::new();
         for (k, v) in &cfg.headers {
@@ -456,9 +459,43 @@ async fn open(cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
         }
         let config =
             StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(headers);
-        ().serve(StreamableHttpClientTransport::from_config(config))
+        // A stored sign-in (`ptc auth login`) makes the server a signed-in one.
+        let stored = match &cfg.auth_dir {
+            Some(dir) => {
+                let store = Store::new(dir.clone(), name, url);
+                store.read()?.map(|saved| (store, saved))
+            }
+            None => None,
+        };
+        let Some((store, saved)) = stored else {
+            return ().serve(StreamableHttpClientTransport::from_config(config))
+                .await
+                .map_err(|e| init_error(e, name, false));
+        };
+        let mut manager = AuthorizationManager::new(url.as_str())
             .await
-            .map_err(init_error)
+            .map_err(|e| anyhow!("setting up the sign-in failed: {}", plain(&e)))?;
+        manager.set_credential_store(store);
+        // Discovery runs here: refreshing needs the token endpoint.
+        match manager.initialize_from_store().await {
+            Ok(true) => {}
+            // No token left, or the server's issuer changed and the old
+            // sign-in was cleared.
+            Ok(false) | Err(AuthError::AuthorizationRequired) => bail!(expired(name)),
+            Err(e) => bail!("setting up the sign-in failed: {}", plain(&e)),
+        }
+        // rmcp configures the client without the secret DCR returned.
+        if let Some(secret) = saved.client_secret {
+            let client = OAuthClientConfig::new(saved.credentials.client_id.clone(), url.as_str())
+                .with_client_secret(secret);
+            manager
+                .configure_client(client)
+                .map_err(|e| anyhow!("setting up the sign-in failed: {}", plain(&e)))?;
+        }
+        let client = AuthClient::new(signed_in_client()?, manager);
+        ().serve(StreamableHttpClientTransport::with_client(client, config))
+            .await
+            .map_err(|e| init_error(e, name, true))
     } else if let Some(command) = &cfg.command {
         let cmd = tokio::process::Command::new(command).configure(|c| {
             c.args(&cfg.args).envs(&cfg.env);
@@ -473,25 +510,67 @@ async fn open(cfg: &ServerConfig, tail: &StderrTail) -> Result<Client> {
         if let Some(stderr) = stderr {
             tail.spawn_reader(stderr);
         }
-        ().serve(transport).await.map_err(init_error)
+        ().serve(transport).await.map_err(|e| {
+            if e.is_authorization_required() {
+                anyhow!("the server asks for a sign-in, which only `url` servers support")
+            } else {
+                init_error(e, name, false)
+            }
+        })
     } else {
         bail!("needs either `command` or `url`")
     }
 }
 
+/// Why a signed-in server's sign-in no longer works.
+fn expired(name: &str) -> String {
+    format!("its sign-in has expired or was revoked: run `ptc auth login {name}`")
+}
+
+/// The HTTP client for a signed-in server, which carries its token.
+fn signed_in_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if follows(attempt.status(), attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .context("building the HTTP client")
+}
+
+/// Redirects a signed-in server's requests may follow: 307 and 308, to the
+/// same origin, at most 10 hops. Those keep the method and body, and the
+/// token and the config's headers never go to another host. Anything else is
+/// handed back as the response.
+fn follows(status: reqwest::StatusCode, previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    matches!(status.as_u16(), 307 | 308)
+        && previous.len() < 10
+        && previous
+            .first()
+            .is_some_and(|first| first.origin() == next.origin())
+}
+
 /// Turns a failed handshake into a reason a model can act on, without
-/// rmcp's Rust type paths.
-fn init_error(e: ClientInitializeError) -> anyhow::Error {
+/// rmcp's Rust type paths. `signed_in` is whether a sign-in was stored.
+fn init_error(e: ClientInitializeError, name: &str, signed_in: bool) -> anyhow::Error {
     if e.is_authorization_required() {
-        return anyhow!(
-            "needs a sign-in (OAuth), which ptc doesn't support yet; add a token in ptc's config headers if the server accepts one"
-        );
+        return if signed_in {
+            anyhow!(expired(name))
+        } else {
+            anyhow!(
+                "needs a sign-in: run `ptc auth login {name}`; or add a token in ptc's config headers if the server accepts one"
+            )
+        };
     }
     match e {
         ClientInitializeError::TransportError { error, context } => {
-            anyhow!("{}, when {context}", error.error)
+            anyhow!("{}, when {context}", plain(&error.error))
         }
-        other => anyhow!(other),
+        other => anyhow!(plain(&other)),
     }
 }
 
@@ -907,7 +986,7 @@ mod tests {
             },
         );
         let tail = StderrTail::new();
-        let err = open(&servers["t"], &tail)
+        let err = open("t", &servers["t"], &tail)
             .await
             .map(|_| ())
             .expect_err("sh is not an MCP server");
@@ -932,11 +1011,32 @@ mod tests {
             ..Default::default()
         };
         let tail = StderrTail::new();
-        let err = open(&cfg, &tail)
+        let err = open("t", &cfg, &tail)
             .await
             .map(|_| ())
             .expect_err("sh is not an MCP server");
         let reason = format!("{err:#}{}", tail.explain().await);
         assert!(reason.contains("sign-in expired"), "{reason}");
+    }
+
+    #[test]
+    fn a_signed_in_server_follows_only_same_origin_307_and_308() {
+        use reqwest::{StatusCode, Url};
+        let url = |u: &str| Url::parse(u).unwrap();
+        let first = url("http://127.0.0.1:1/mcp");
+        let same = url("http://127.0.0.1:1/other");
+        let other_port = url("http://127.0.0.1:2/mcp");
+        let other_host = url("http://example.com:1/mcp");
+        let from = std::slice::from_ref(&first);
+        assert!(follows(StatusCode::TEMPORARY_REDIRECT, from, &same));
+        assert!(follows(StatusCode::PERMANENT_REDIRECT, from, &same));
+        assert!(!follows(StatusCode::FOUND, from, &same));
+        assert!(!follows(StatusCode::SEE_OTHER, from, &same));
+        assert!(!follows(StatusCode::MOVED_PERMANENTLY, from, &same));
+        assert!(!follows(StatusCode::TEMPORARY_REDIRECT, from, &other_port));
+        assert!(!follows(StatusCode::TEMPORARY_REDIRECT, from, &other_host));
+        let ten = vec![first.clone(); 10];
+        assert!(!follows(StatusCode::TEMPORARY_REDIRECT, &ten, &same));
+        assert!(follows(StatusCode::TEMPORARY_REDIRECT, &ten[..9], &same));
     }
 }
