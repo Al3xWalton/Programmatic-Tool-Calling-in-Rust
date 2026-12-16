@@ -86,7 +86,16 @@ pub async fn login(config_flag: Option<PathBuf>, name: &str, no_browser: bool) -
     }
     eprintln!("ptc: waiting for the sign-in (up to 5 minutes)");
 
-    let mut callback = wait_for_callback(&listener, LOGIN_TIMEOUT).await?;
+    // The state ptc sent: read from the address, not from rmcp's internals.
+    let state = reqwest::Url::parse(&auth_url)
+        .ok()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+        })
+        .ok_or_else(|| anyhow!("{name}: the sign-in address has no state"))?;
+    let mut callback = wait_for_callback(&listener, LOGIN_TIMEOUT, &state).await?;
     let exchanged = manager
         .exchange_code_for_token_with_issuer(
             &callback.code,
@@ -170,54 +179,122 @@ struct Callback {
     stream: TcpStream,
 }
 
-/// Serves the listener until `GET /callback` arrives with a code. Any other
-/// path gets a 404 and waiting goes on. A callback with `error=` fails with
-/// that code; none arriving within `timeout` fails too.
-async fn wait_for_callback(listener: &TcpListener, timeout: Duration) -> Result<Callback> {
+/// What to do with one request to the listener.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// Not addressed to ptc's own loopback address (a DNS-rebinding page).
+    WrongHost,
+    /// Not `GET /callback`.
+    NotFound,
+    /// Carries no `state`, or one other than the state ptc sent. It is
+    /// ignored, `error=` included: anyone on this machine can send it.
+    WrongState,
+    /// The right state and `error=`: the server refused the sign-in.
+    Refused(String),
+    /// The right state, but no code.
+    NoCode,
+    /// The right state and a code.
+    Code {
+        code: String,
+        issuer: Option<String>,
+    },
+}
+
+/// Decides what a request means. `host` is its `Host` header, `port` the
+/// listener's, `state` the one in the authorization address.
+fn judge(method: &str, target: &str, host: Option<&str>, port: u16, state: &str) -> Verdict {
+    let host = host.map(str::to_ascii_lowercase);
+    if host.as_deref() != Some(&format!("127.0.0.1:{port}"))
+        && host.as_deref() != Some(&format!("localhost:{port}"))
+    {
+        return Verdict::WrongHost;
+    }
+    let (route, query) = target.split_once('?').unwrap_or((target, ""));
+    if method != "GET" || route != "/callback" {
+        return Verdict::NotFound;
+    }
+    let params = parse_query(query);
+    let get = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    if get("state").as_deref() != Some(state) {
+        return Verdict::WrongState;
+    }
+    if let Some(error) = get("error") {
+        return Verdict::Refused(sanitize(&error));
+    }
+    match get("code") {
+        Some(code) => Verdict::Code {
+            code,
+            issuer: get("iss"),
+        },
+        None => Verdict::NoCode,
+    }
+}
+
+/// Serves the listener until `GET /callback` arrives with a code and the
+/// `state` ptc sent. Requests for another host, another path or another
+/// state get an error reply and waiting goes on. A callback with `error=` and
+/// the right state fails with that code; none arriving within `timeout` fails
+/// too.
+async fn wait_for_callback(
+    listener: &TcpListener,
+    timeout: Duration,
+    state: &str,
+) -> Result<Callback> {
+    let port = listener.local_addr().context("the listener's port")?.port();
     let serve = async {
         loop {
             let (mut stream, _) = listener.accept().await.context("accepting the browser")?;
-            let Some(line) = read_request_line(&mut stream).await else {
+            let Some((line, host)) = read_request(&mut stream).await else {
                 continue;
             };
             let mut parts = line.split_whitespace();
             let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            let (route, query) = target.split_once('?').unwrap_or((target, ""));
-            if method != "GET" || route != "/callback" {
-                respond(&mut stream, "404 Not Found", &page("Not found.")).await;
-                continue;
+            match judge(method, target, host.as_deref(), port, state) {
+                Verdict::WrongHost => {
+                    respond(&mut stream, "400 Bad Request", &page("Wrong address.")).await;
+                }
+                Verdict::NotFound => {
+                    respond(&mut stream, "404 Not Found", &page("Not found.")).await;
+                }
+                Verdict::WrongState => {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        &page("This sign-in address is not the one ptc is waiting for."),
+                    )
+                    .await;
+                }
+                Verdict::NoCode => {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        &page("This address needs a code and a state."),
+                    )
+                    .await;
+                }
+                Verdict::Refused(error) => {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        &page("Sign-in failed; see the terminal."),
+                    )
+                    .await;
+                    bail!("the server refused the sign-in: {error}");
+                }
+                Verdict::Code { code, issuer } => {
+                    return Ok(Callback {
+                        code,
+                        state: state.to_string(),
+                        issuer,
+                        stream,
+                    });
+                }
             }
-            let params = parse_query(query);
-            let get = |key: &str| {
-                params
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.clone())
-            };
-            if let Some(error) = get("error") {
-                respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    &page("Sign-in failed; see the terminal."),
-                )
-                .await;
-                bail!("the server refused the sign-in: {}", sanitize(&error));
-            }
-            let (Some(code), Some(state)) = (get("code"), get("state")) else {
-                respond(
-                    &mut stream,
-                    "400 Bad Request",
-                    &page("This address needs a code and a state."),
-                )
-                .await;
-                continue;
-            };
-            return Ok(Callback {
-                code,
-                state,
-                issuer: get("iss"),
-                stream,
-            });
         }
     };
     match tokio::time::timeout(timeout, serve).await {
@@ -229,20 +306,29 @@ async fn wait_for_callback(listener: &TcpListener, timeout: Duration) -> Result<
     }
 }
 
-/// The first line of the request, or `None` for a connection that sent
-/// nothing useful within five seconds.
-async fn read_request_line(stream: &mut TcpStream) -> Option<String> {
+/// The request line and the `Host` header, or `None` for a connection that
+/// sent no complete request head within five seconds.
+async fn read_request(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
     let read = async {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
-        while buf.len() < 8192 && !buf.windows(2).any(|w| w == b"\r\n") {
+        while buf.len() < 8192 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
             match stream.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
         }
-        let end = buf.windows(2).position(|w| w == b"\r\n")?;
-        String::from_utf8(buf[..end].to_vec()).ok()
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8(buf[..end].to_vec()).ok()?;
+        let mut lines = head.split("\r\n");
+        let line = lines.next()?.to_string();
+        let host = lines.find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_string())
+        });
+        Some((line, host))
     };
     tokio::time::timeout(Duration::from_secs(5), read)
         .await
@@ -510,8 +596,12 @@ mod tests {
 
     /// Sends one request and returns the status line of the reply.
     async fn get(port: u16, target: &str) -> String {
+        get_host(port, target, &format!("127.0.0.1:{port}")).await
+    }
+
+    async fn get_host(port: u16, target: &str, host: &str) -> String {
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
             .await
             .unwrap();
         let mut reply = String::new();
@@ -528,7 +618,7 @@ mod tests {
             let ok = get(port, "/callback?code=a%20b&state=s1&iss=http%3A%2F%2Fx").await;
             (not_found, bad, ok)
         });
-        let mut cb = wait_for_callback(&l, Duration::from_secs(10))
+        let mut cb = wait_for_callback(&l, Duration::from_secs(10), "s1")
             .await
             .unwrap();
         assert_eq!((cb.code.as_str(), cb.state.as_str()), ("a b", "s1"));
@@ -540,17 +630,79 @@ mod tests {
         assert!(ok.contains("200"), "{ok}");
     }
 
+    #[test]
+    fn judging_requests_by_host_and_state() {
+        let ok = "/callback?code=c&state=S&iss=http%3A%2F%2Fx";
+        let judge_at = |target: &str, host: Option<&str>| judge("GET", target, host, 5, "S");
+        assert_eq!(
+            judge_at(ok, Some("127.0.0.1:5")),
+            Verdict::Code {
+                code: "c".into(),
+                issuer: Some("http://x".into())
+            }
+        );
+        assert!(matches!(
+            judge_at(ok, Some("LocalHost:5")),
+            Verdict::Code { .. }
+        ));
+        for host in [
+            None,
+            Some("evil.com"),
+            Some("127.0.0.1"),
+            Some("127.0.0.1:6"),
+        ] {
+            assert_eq!(judge_at(ok, host), Verdict::WrongHost, "{host:?}");
+        }
+        let h = Some("127.0.0.1:5");
+        assert_eq!(judge_at("/callback?code=c&state=X", h), Verdict::WrongState);
+        assert_eq!(judge_at("/callback?code=c", h), Verdict::WrongState);
+        assert_eq!(judge_at("/callback?error=denied", h), Verdict::WrongState);
+        assert_eq!(
+            judge_at("/callback?error=denied&state=X", h),
+            Verdict::WrongState
+        );
+        assert_eq!(
+            judge_at("/callback?error=denied&state=S", h),
+            Verdict::Refused("denied".into())
+        );
+        assert_eq!(judge_at("/callback?state=S", h), Verdict::NoCode);
+        assert_eq!(judge_at("/other", h), Verdict::NotFound);
+        assert_eq!(judge("POST", "/callback", h, 5, "S"), Verdict::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_correct_callback_after_bad_ones_still_completes() {
+        let (l, port) = listener().await;
+        let client = tokio::spawn(async move {
+            let wrong_state = get(port, "/callback?error=denied&state=X").await;
+            let wrong_code = get(port, "/callback?code=evil&state=X").await;
+            let wrong_host = get_host(port, "/callback?code=c&state=S", "evil.com").await;
+            let ok = get(port, "/callback?code=good&state=S").await;
+            (wrong_state, wrong_code, wrong_host, ok)
+        });
+        let mut cb = wait_for_callback(&l, Duration::from_secs(10), "S")
+            .await
+            .unwrap();
+        assert_eq!((cb.code.as_str(), cb.state.as_str()), ("good", "S"));
+        respond(&mut cb.stream, "200 OK", "done").await;
+        let (a, b, c, ok) = client.await.unwrap();
+        for bad in [a, b, c] {
+            assert!(bad.contains("400"), "{bad}");
+        }
+        assert!(ok.contains("200"), "{ok}");
+    }
+
     #[tokio::test]
     async fn an_error_callback_fails_with_a_clean_code() {
         let (l, port) = listener().await;
         tokio::spawn(async move {
             get(
                 port,
-                "/callback?error=access_denied%3Cscript%3E&error_description=x",
+                "/callback?state=s1&error=access_denied%3Cscript%3E&error_description=x",
             )
             .await
         });
-        let err = wait_for_callback(&l, Duration::from_secs(10))
+        let err = wait_for_callback(&l, Duration::from_secs(10), "s1")
             .await
             .err()
             .unwrap()
@@ -561,7 +713,7 @@ mod tests {
     #[tokio::test]
     async fn it_times_out_with_a_clear_message() {
         let (l, _) = listener().await;
-        let err = wait_for_callback(&l, Duration::from_millis(100))
+        let err = wait_for_callback(&l, Duration::from_millis(100), "s1")
             .await
             .err()
             .unwrap()

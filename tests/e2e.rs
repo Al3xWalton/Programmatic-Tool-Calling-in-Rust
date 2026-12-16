@@ -1011,6 +1011,35 @@ async fn login_fake(config: &std::path::Path) -> (bool, String, String) {
         }
     }
     let url = url.unwrap_or_else(|| panic!("no sign-in address printed: {seen}"));
+    // Someone else on this machine hits the listener first: a wrong state
+    // (even with `error=`) and a wrong Host are turned away, and the real
+    // sign-in below still completes.
+    let parsed = reqwest::Url::parse(&url).expect("sign-in address");
+    let query = |key: &str| {
+        parsed
+            .query_pairs()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| panic!("no {key} in {url}"))
+    };
+    let (redirect, state) = (query("redirect_uri"), query("state"));
+    let client = reqwest::Client::new();
+    for forged in [
+        format!("{redirect}?error=access_denied&state=wrong"),
+        format!("{redirect}?code=evil&state=wrong"),
+        format!("{redirect}?error=access_denied"),
+    ] {
+        let status = client.get(&forged).send().await.expect("forged").status();
+        assert_eq!(status.as_u16(), 400, "{forged}");
+    }
+    let status = client
+        .get(format!("{redirect}?code=evil&state={state}"))
+        .header("host", "evil.example")
+        .send()
+        .await
+        .expect("forged host")
+        .status();
+    assert_eq!(status.as_u16(), 400);
     let page = reqwest::get(&url)
         .await
         .expect("follow the sign-in address");
