@@ -216,6 +216,50 @@ pub fn to_locale_string(n: i64) -> String {
     out
 }
 
+/// `haystack.replace(pattern, replacement)` for a string pattern and a string
+/// replacement: only the first match is replaced, and the replacement follows
+/// `GetSubstitution`. `$$` is `$`, `$&` is the match, `` $` `` is the text
+/// before it and `$'` the text after it. Every other `$` stays literal: with a
+/// string pattern there are no captures, so `$1` and `$<` are plain text.
+// Rust port: a `&str` is already well-formed, and the slices fall on char
+// boundaries because the match is found with `str::find`.
+pub fn replace_first(haystack: &str, pattern: &str, replacement: &str) -> String {
+    let Some(position) = haystack.find(pattern) else {
+        return haystack.to_string();
+    };
+    let before = &haystack[..position];
+    let after = &haystack[position + pattern.len()..];
+    let mut out = String::from(before);
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('$') => {
+                out.push('$');
+                chars.next();
+            }
+            Some('&') => {
+                out.push_str(pattern);
+                chars.next();
+            }
+            Some('`') => {
+                out.push_str(before);
+                chars.next();
+            }
+            Some('\'') => {
+                out.push_str(after);
+                chars.next();
+            }
+            _ => out.push('$'),
+        }
+    }
+    out.push_str(after);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +433,52 @@ mod tests {
             assert_eq!(to_locale_string(-1234), "-1,234");
             assert_eq!(to_locale_string(-12), "-12");
             assert_eq!(to_locale_string(i64::MIN), "-9,223,372,036,854,775,808");
+        }
+    }
+
+    // Checked against Node: `"...".replace(pattern, replacement)`.
+    mod replace_first {
+        use super::*;
+
+        #[test]
+        fn dollar_dollar_is_a_dollar() {
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$$"), "a$b");
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$$$"), "a$$b");
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$$1"), "a$1b");
+        }
+
+        #[test]
+        fn dollar_ampersand_is_the_match() {
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$&"), "a{{t}}b");
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$&$&"), "a{{t}}{{t}}b");
+        }
+
+        #[test]
+        fn backtick_and_quote_are_the_text_around_the_match() {
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$`"), "aab");
+            assert_eq!(replace_first("a{{t}}b", "{{t}}", "$'"), "abb");
+            assert_eq!(replace_first("é{{t}}😀", "{{t}}", "[$`|$']"), "é[é|😀]😀");
+        }
+
+        #[test]
+        fn other_dollars_stay_literal() {
+            assert_eq!(
+                replace_first("a{{t}}b", "{{t}}", "$1 $0 $< $x $"),
+                "a$1 $0 $< $x $b"
+            );
+        }
+
+        #[test]
+        fn only_the_first_match_is_replaced() {
+            assert_eq!(
+                replace_first("a{{t}}b{{t}}", "{{t}}", "x$$$$y"),
+                "ax$$yb{{t}}"
+            );
+        }
+
+        #[test]
+        fn no_match_returns_the_haystack() {
+            assert_eq!(replace_first("ab", "{{t}}", "z"), "ab");
         }
     }
 }
