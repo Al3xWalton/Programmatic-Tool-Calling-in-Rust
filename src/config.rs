@@ -79,6 +79,28 @@ pub fn default_path(flag: Option<PathBuf>) -> Option<PathBuf> {
     resolve_path(flag, std::env::var_os(CONFIG_ENV), dirs::home_dir())
 }
 
+/// Whether a file's `mode` lets group or others read, write or run it. The
+/// config can hold tokens (`headers`, `env`), so it should be owner-only.
+fn too_open(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Warns once per run, on stderr, when the config at `path` is open to
+/// group or others. It never refuses and never changes the file.
+fn warn_if_open(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let open = std::fs::metadata(path).is_ok_and(|m| too_open(m.permissions().mode()));
+    if open && !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "ptc: {} can be read by other users, and it may hold tokens; run: chmod 600 {}",
+            path.display(),
+            path.display()
+        );
+    }
+}
+
 /// Reads and validates the config at `path`. A missing file means no
 /// servers. Bad entries land in `problems` and are left out of `servers`.
 pub fn load(path: &Path) -> Result<Loaded> {
@@ -87,6 +109,7 @@ pub fn load(path: &Path) -> Result<Loaded> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::default()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    warn_if_open(path);
     parse(&text, path)
 }
 
@@ -218,6 +241,34 @@ fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_owner_access_is_not_too_open() {
+        assert!(!too_open(0o600));
+        assert!(!too_open(0o400));
+        assert!(!too_open(0o700));
+        assert!(too_open(0o644));
+        assert!(too_open(0o640));
+        assert!(too_open(0o604));
+        assert!(too_open(0o660));
+    }
+
+    #[test]
+    fn a_0644_file_is_flagged_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ptc-config-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+        assert!(too_open(mode(&file)));
+        assert!(load(&file).is_ok(), "an open file still loads");
+        assert_eq!(mode(&file) & 0o777, 0o644, "the file is not changed");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!too_open(mode(&file)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn load_text(text: &str) -> Result<Loaded> {
