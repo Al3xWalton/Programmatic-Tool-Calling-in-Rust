@@ -529,6 +529,7 @@ name = "ptc"
 version = "0.2.0"
 dependencies = [
  "base64",
+ "indexmap",
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
