@@ -4,6 +4,7 @@
 //! Modules are added as they are ported.
 
 pub mod codec;
+pub mod executor;
 pub mod executor_types;
 pub mod js;
 pub mod json_schema_types;
@@ -12,6 +13,10 @@ pub mod tool_types;
 pub mod truncate;
 pub mod utils;
 
+pub use executor::{ToolDispatcher, ToolProvider};
+pub use executor_types::{
+    ConnectorBinding, ExecuteOptions, ExecuteResult, Executor, ResolvedProvider,
+};
 pub use json_schema_types::{
     JsonSchemaToolDescriptor, JsonSchemaToolDescriptors, generate_types_from_json_schema,
     json_schema_to_type,
