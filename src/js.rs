@@ -396,6 +396,21 @@ pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
         .then_with(|| level(|e| e.tertiary as u32))
 }
 
+/// `encodeURIComponent(s)`: percent-encodes the UTF-8 bytes of every character
+/// except `A-Z a-z 0-9 - _ . ! ~ * ' ( )`, with upper-case hex.
+// Rust port: a `&str` holds no lone surrogates, so there is no `URIError` case.
+pub fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +719,34 @@ mod tests {
             assert_eq!(sorted(&["ð", "d", "e", "dz"]), ["d", "ð", "dz", "e"]);
             assert_eq!(sorted(&["þ", "z", "zz"]), ["z", "zz", "þ"]);
             assert_eq!(sorted(&["ø", "o", "oz", "õ"]), ["o", "õ", "ø", "oz"]);
+        }
+    }
+
+    mod encode_uri_component {
+        use super::*;
+
+        // Vectors checked against Node's built-in `encodeURIComponent`.
+        #[test]
+        fn reserved_characters_and_space_are_encoded() {
+            assert_eq!(
+                encode_uri_component("/ ? # & = + $ , : ; @"),
+                "%2F%20%3F%20%23%20%26%20%3D%20%2B%20%24%20%2C%20%3A%20%3B%20%40"
+            );
+            assert_eq!(encode_uri_component(" "), "%20");
+        }
+
+        #[test]
+        fn non_ascii_is_encoded_as_utf8() {
+            assert_eq!(encode_uri_component("é"), "%C3%A9");
+            assert_eq!(encode_uri_component("😀"), "%F0%9F%98%80");
+            assert_eq!(encode_uri_component("日本"), "%E6%97%A5%E6%9C%AC");
+        }
+
+        #[test]
+        fn unreserved_marks_are_kept() {
+            assert_eq!(encode_uri_component("!'()*"), "!'()*");
+            assert_eq!(encode_uri_component("a-b_c.d~e9Z"), "a-b_c.d~e9Z");
+            assert_eq!(encode_uri_component(""), "");
         }
     }
 }
