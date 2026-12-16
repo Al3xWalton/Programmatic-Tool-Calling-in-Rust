@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -31,11 +31,12 @@ use ptc::executor_types::BoxFuture;
 use ptc::proxy_tool::{FacetHost, get_codemode_runtime};
 use ptc::runtime::ToolLogEntryState;
 use ptc::{
-    CodemodeApproveOptions, CodemodeConnector, CodemodeRejectOptions, CodemodeRollbackOptions,
-    CodemodeRuntimeHandle, CodemodeRuntimeToolOptions, ConnectorTool, ConnectorTools,
-    CreateCodemodeRuntimeOptions, ExecutionState, ExecutionStatus, PendingAction, ProxyToolInput,
-    ProxyToolOutput, QuickJsExecutor, QuickJsExecutorOptions, SaveSnippetOptions, Snippet,
-    ToolDecision, ToolLogEntry, create_codemode_runtime,
+    CodemodeApproveOptions, CodemodeConnector, CodemodeExpireOptions, CodemodeRejectOptions,
+    CodemodeRollbackOptions, CodemodeRuntimeHandle, CodemodeRuntimeToolOptions, ConnectorTool,
+    ConnectorTools, CreateCodemodeRuntimeOptions, ExecutionEndStatus, ExecutionState,
+    ExecutionStatus, PassEndStatus, PendingAction, ProxyToolInput, ProxyToolOutput,
+    QuickJsExecutor, QuickJsExecutorOptions, SaveSnippetOptions, Snippet, ToolDecision,
+    ToolLogEntry, TransformResult, create_codemode_runtime,
 };
 use serde_json::{Value, json};
 
@@ -52,6 +53,17 @@ struct Effects {
     notes: Mutex<Vec<String>>,
     // Real executions of `read_counter`, so a re-execution is observable.
     ephemeral_reads: AtomicI64,
+    // Per-execution lifecycle tracking — proves the executionId-scoped resource
+    // contract: opened once per run on first use, disposed once on a terminal
+    // status (never on pause).
+    opened: Mutex<Vec<String>>,
+    disposed: Mutex<Vec<(String, ExecutionEndStatus)>>,
+    // Per-pass lifecycle — on_pass_end fires for EVERY pass, including pauses.
+    pass_ends: Mutex<Vec<(String, PassEndStatus)>>,
+    // Count real executions so forced-eviction tests can distinguish durable
+    // replay from accidentally running a recorded read again.
+    list_items_executions: AtomicI64,
+    get_bytes_executions: AtomicI64,
 }
 
 /// What the tools did, as `sideEffects()` returns it.
@@ -99,7 +111,10 @@ impl CodemodeConnector for ItemsConnector {
                 "List all items.",
                 connector_execute(move |_args, _ctx| {
                     let fx = Arc::clone(&fx);
-                    async move { Ok(Value::Array(fx.created.lock().unwrap().clone())) }
+                    async move {
+                        fx.list_items_executions.fetch_add(1, Ordering::SeqCst);
+                        Ok(Value::Array(fx.created.lock().unwrap().clone()))
+                    }
                 }),
             ),
         );
@@ -124,17 +139,22 @@ impl CodemodeConnector for ItemsConnector {
             },
         );
 
+        let fx = Arc::clone(&self.effects);
         tools.insert(
             "get_bytes".to_string(),
             // Binary result — exercises the storage codec roundtrip through the
             // durable log (record on first pass, replay decoded on resume).
             tool(
                 "Return binary data.",
-                connector_execute(|_args, _ctx| async {
-                    Ok(encode_codemode_value(
-                        BinaryKind::Uint8Array,
-                        &[1, 2, 3, 4, 5],
-                    ))
+                connector_execute(move |_args, _ctx| {
+                    let fx = Arc::clone(&fx);
+                    async move {
+                        fx.get_bytes_executions.fetch_add(1, Ordering::SeqCst);
+                        Ok(encode_codemode_value(
+                            BinaryKind::Uint8Array,
+                            &[1, 2, 3, 4, 5],
+                        ))
+                    }
                 }),
             ),
         );
@@ -147,14 +167,22 @@ impl CodemodeConnector for ItemsConnector {
             ),
         );
 
+        let fx = Arc::clone(&self.effects);
         tools.insert(
             "session_id".to_string(),
             // Reads the execution context — opens a per-execution "session".
             tool(
                 "Return the current execution id.",
-                connector_execute(|_args, ctx| async move {
-                    let execution_id = ctx.map(|ctx| ctx.execution_id).unwrap_or_default();
-                    Ok(json!({ "executionId": execution_id }))
+                connector_execute(move |_args, ctx| {
+                    let fx = Arc::clone(&fx);
+                    async move {
+                        let execution_id = ctx.map(|ctx| ctx.execution_id).unwrap_or_default();
+                        let mut opened = fx.opened.lock().unwrap();
+                        if !execution_id.is_empty() && !opened.contains(&execution_id) {
+                            opened.push(execution_id.clone());
+                        }
+                        Ok(json!({ "executionId": execution_id }))
+                    }
                 }),
             ),
         );
@@ -253,6 +281,28 @@ impl CodemodeConnector for ItemsConnector {
     fn state(&self) -> &ConnectorState {
         &self.state
     }
+
+    fn dispose_execution(
+        &self,
+        execution_id: &str,
+        status: ExecutionEndStatus,
+    ) -> BoxFuture<'_, ()> {
+        self.effects
+            .disposed
+            .lock()
+            .unwrap()
+            .push((execution_id.to_string(), status));
+        Box::pin(async {})
+    }
+
+    fn on_pass_end(&self, execution_id: &str, status: PassEndStatus) -> BoxFuture<'_, ()> {
+        self.effects
+            .pass_ends
+            .lock()
+            .unwrap()
+            .push((execution_id.to_string(), status));
+        Box::pin(async {})
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,8 +346,23 @@ struct RunOptions {
 struct Host {
     ctx: Arc<FacetHost>,
     items: Arc<ItemsConnector>,
-    // Declared last, so it drops after `ctx` has closed its databases.
-    _dir: TempDir,
+    // Declared last, so it drops after `ctx` has closed its databases. An
+    // `Arc` so an eviction can hand the directory to the next host.
+    dir: Arc<TempDir>,
+    // `enableShaping()`: the runtime wraps every completed result.
+    shape: AtomicBool,
+}
+
+/// What `lifecycle()` returns.
+struct Lifecycle {
+    opened: Vec<String>,
+    disposed: Vec<(String, ExecutionEndStatus)>,
+}
+
+/// What `executionCounts()` returns.
+struct ExecutionCounts {
+    list_items: i64,
+    get_bytes: i64,
 }
 
 /// What `raceRejectDuringApprovedExecute` returns.
@@ -312,38 +377,65 @@ struct RaceOutcome {
 
 /// A fresh host per test, so executions and state never bleed across tests.
 fn host() -> Host {
-    let dir = TempDir::new();
-    Host {
-        ctx: Arc::new(FacetHost::directory(dir.0.clone())),
-        items: Arc::new(ItemsConnector::default()),
-        _dir: dir,
-    }
+    Host::over(Arc::new(TempDir::new()))
 }
 
 impl Host {
+    /// A host with a fresh connector over the facet databases in `dir`.
+    fn over(dir: Arc<TempDir>) -> Host {
+        Host {
+            ctx: Arc::new(FacetHost::directory(dir.0.clone())),
+            items: Arc::new(ItemsConnector::default()),
+            dir,
+            shape: AtomicBool::new(false),
+        }
+    }
+
+    // Rust port: stands in for `evictDurableObject(stub)`. It drops the host's
+    // runtimes, `FacetHost` and connector, then reopens the same directory with
+    // a fresh connector, so the instance-only counters and logs start empty
+    // while the facet's SQLite state survives. The directory is handed over, not
+    // deleted: the `Arc` keeps it alive across the drop.
+    fn evict(self) -> Host {
+        let dir = Arc::clone(&self.dir);
+        drop(self);
+        Host::over(dir)
+    }
+
     // Rust port: `#items()`'s `??=` is the connector made in `host()`.
     // `#runtime()` builds a new handle on every call, with a new executor.
-    // `transformResult` waits for part 2 (it has no user here).
     fn runtime(
         &self,
         name: Option<String>,
         max_executions: Option<i64>,
+        no_connectors: bool,
     ) -> Arc<dyn CodemodeRuntimeHandle> {
         let items: Arc<dyn CodemodeConnector> = self.items.clone();
+        // When set, the runtime wraps every completed result so tests can assert
+        // the transformResult hook fires on both the initial run and a resume.
+        let transform_result: Option<TransformResult> = if self.shape.load(Ordering::SeqCst) {
+            Some(Arc::new(|result: Option<Value>| {
+                Box::pin(
+                    async move { Ok(Some(json!({ "shaped": result.unwrap_or(Value::Null) }))) },
+                )
+            }))
+        } else {
+            None
+        };
         create_codemode_runtime(CreateCodemodeRuntimeOptions {
             ctx: Arc::clone(&self.ctx),
-            connectors: vec![items],
+            connectors: if no_connectors { vec![] } else { vec![items] },
             executor: Arc::new(QuickJsExecutor::new(QuickJsExecutorOptions::default())),
             name,
             max_executions,
-            transform_result: None,
+            transform_result,
         })
         .expect("create the runtime")
     }
 
     async fn run(&self, code: &str, options: RunOptions) -> ProxyToolOutput {
         let codemode = self
-            .runtime(options.name, options.max_executions)
+            .runtime(options.name, options.max_executions, false)
             .tool(None)
             .expect("create the tool");
         codemode
@@ -355,7 +447,7 @@ impl Host {
     }
 
     async fn approve(&self, execution_id: &str) -> ProxyToolOutput {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .approve(CodemodeApproveOptions {
                 execution_id: execution_id.to_string(),
             })
@@ -364,7 +456,7 @@ impl Host {
     }
 
     async fn reject(&self, seq: i64, execution_id: &str) -> bool {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .reject(CodemodeRejectOptions {
                 seq,
                 execution_id: execution_id.to_string(),
@@ -374,7 +466,7 @@ impl Host {
     }
 
     async fn rollback(&self, execution_id: &str) {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .rollback(CodemodeRollbackOptions {
                 execution_id: execution_id.to_string(),
             })
@@ -383,21 +475,89 @@ impl Host {
     }
 
     async fn pending(&self, execution_id: Option<&str>) -> Vec<PendingAction> {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .pending(execution_id)
             .await
             .expect("pending")
     }
 
-    async fn executions(&self) -> Vec<ExecutionState> {
-        self.runtime(None, None)
+    fn enable_shaping(&self) {
+        self.shape.store(true, Ordering::SeqCst);
+    }
+
+    /// Approve via a runtime whose connector set no longer includes "items" —
+    /// exercises the recorded-connector-requirements validation on resume.
+    async fn approve_without_items(&self, execution_id: &str) -> ProxyToolOutput {
+        self.runtime(None, None, true)
+            .approve(CodemodeApproveOptions {
+                execution_id: execution_id.to_string(),
+            })
+            .await
+            .expect("approve")
+    }
+
+    /// Run a snippet by name on a runtime with NO connectors configured.
+    async fn run_snippet_without_items(&self, snippet: &str) -> ProxyToolOutput {
+        let codemode = self
+            .runtime(None, None, true)
+            .tool(None)
+            .expect("create the tool");
+        codemode
+            .execute(ProxyToolInput {
+                code: format!("async () => await codemode.run({})", json!(snippet)),
+            })
+            .await
+            .expect("execute")
+    }
+
+    async fn expire_paused(&self, max_age_ms: i64) -> Vec<String> {
+        self.runtime(None, None, false)
+            .expire_paused(Some(CodemodeExpireOptions {
+                max_age_ms: Some(max_age_ms),
+            }))
+            .await
+            .expect("expire_paused")
+    }
+
+    /// Begin an execution directly on the facet and "die" without running a
+    /// pass — leaves the row stuck in `running`, like a host crash mid-pass.
+    async fn begin_only(&self, code: &str) -> String {
+        get_codemode_runtime(&self.ctx, None)
+            .expect("get the facet")
+            .begin(code, None)
+            .await
+            .expect("begin")
+    }
+
+    fn lifecycle(&self) -> Lifecycle {
+        let fx = &self.items.effects;
+        Lifecycle {
+            opened: fx.opened.lock().unwrap().clone(),
+            disposed: fx.disposed.lock().unwrap().clone(),
+        }
+    }
+
+    fn pass_ends(&self) -> Vec<(String, PassEndStatus)> {
+        self.items.effects.pass_ends.lock().unwrap().clone()
+    }
+
+    fn execution_counts(&self) -> ExecutionCounts {
+        let fx = &self.items.effects;
+        ExecutionCounts {
+            list_items: fx.list_items_executions.load(Ordering::SeqCst),
+            get_bytes: fx.get_bytes_executions.load(Ordering::SeqCst),
+        }
+    }
+
+    async fn executions(&self, name: Option<&str>) -> Vec<ExecutionState> {
+        self.runtime(name.map(str::to_string), None, false)
             .executions(None)
             .await
             .expect("executions")
     }
 
     async fn delete_execution(&self, id: &str) -> bool {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .delete_execution(id)
             .await
             .expect("delete_execution")
@@ -405,7 +565,7 @@ impl Host {
 
     /// The model-facing description of the execute tool.
     fn tool_description(&self, connector_hints: Option<IndexMap<String, String>>) -> String {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .tool(Some(CodemodeRuntimeToolOptions {
                 description: None,
                 connector_hints,
@@ -415,7 +575,7 @@ impl Host {
     }
 
     async fn save_snippet(&self, name: &str, description: &str, execution_id: &str) -> Snippet {
-        self.runtime(None, None)
+        self.runtime(None, None, false)
             .save_snippet(
                 name,
                 SaveSnippetOptions {
@@ -429,7 +589,10 @@ impl Host {
     }
 
     async fn snippets(&self) -> Vec<Snippet> {
-        self.runtime(None, None).snippets().await.expect("snippets")
+        self.runtime(None, None, false)
+            .snippets()
+            .await
+            .expect("snippets")
     }
 
     fn side_effects(&self) -> SideEffects {
@@ -706,7 +869,7 @@ mod codemode_durable_runtime_e2e {
         assert!(h.reject(pending[0].seq, &execution_id).await);
 
         assert_eq!(h.side_effects().created, Vec::<Value>::new());
-        let execs = h.executions().await;
+        let execs = h.executions(None).await;
         let exec = execs.iter().find(|e| e.id == execution_id);
         assert_eq!(exec.map(|e| e.status), Some(ExecutionStatus::Rejected));
     }
@@ -735,7 +898,7 @@ mod codemode_durable_runtime_e2e {
         assert_eq!(h.pending(None).await.len(), 0);
         assert_eq!(h.side_effects().created, Vec::<Value>::new());
         let exec = h
-            .executions()
+            .executions(None)
             .await
             .into_iter()
             .find(|e| e.id == execution_id);
@@ -767,7 +930,7 @@ mod codemode_durable_runtime_e2e {
         assert_eq!(fx.notes, vec!["__reverted__".to_string()]);
 
         // The rollback is reflected in the execution status (not left "completed").
-        let execs = h.executions().await;
+        let execs = h.executions(None).await;
         assert_eq!(
             execs
                 .iter()
@@ -918,7 +1081,7 @@ mod codemode_durable_runtime_e2e {
         let (execution_id, error) = errored(out);
         assert!(error.contains("connector boom"), "{error}");
         let exec = h
-            .executions()
+            .executions(None)
             .await
             .into_iter()
             .find(|e| e.id == execution_id);
@@ -949,7 +1112,7 @@ mod codemode_durable_runtime_e2e {
         results.sort_by_key(|value| value.as_str().unwrap_or_default().to_string());
         assert_eq!(results, vec![json!("A"), json!("B")]);
 
-        let execs = h.executions().await;
+        let execs = h.executions(None).await;
         let completed_count = execs
             .iter()
             .filter(|e| e.status == ExecutionStatus::Completed)
@@ -975,7 +1138,7 @@ mod codemode_durable_runtime_e2e {
                 .await;
             completed(out);
         }
-        let execs = h.executions().await;
+        let execs = h.executions(None).await;
         // At most `maxExecutions` terminal + the just-finished current.
         assert!(execs.len() <= 3, "{} executions", execs.len());
     }
@@ -1050,11 +1213,723 @@ mod codemode_durable_runtime_e2e {
     async fn deletes_an_execution_from_the_audit_trail() {
         let h = host();
         h.run("async () => 1", RunOptions::default()).await;
-        let before = h.executions().await;
+        let before = h.executions(None).await;
         assert!(!before.is_empty());
         let id = before[0].id.clone();
         assert!(h.delete_execution(&id).await);
-        let after = h.executions().await;
+        let after = h.executions(None).await;
         assert!(after.iter().all(|e| e.id != id));
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-execution connector lifecycle (acquire/dispose across pause/resume)
+    // -----------------------------------------------------------------------
+
+    fn disposed(id: &str, status: ExecutionEndStatus) -> (String, ExecutionEndStatus) {
+        (id.to_string(), status)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn threads_the_execution_id_into_a_tools_execute_context() {
+        let h = host();
+        let out = h
+            .run(
+                "async () => await items.session_id()",
+                RunOptions::default(),
+            )
+            .await;
+
+        let (execution_id, result, _) = completed(out);
+        // The id the tool saw equals the run's execution id.
+        assert_eq!(result, Some(json!({ "executionId": execution_id })));
+        assert!(h.lifecycle().opened.contains(&execution_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disposes_connectors_once_when_a_run_completes() {
+        let h = host();
+        let out = h
+            .run(
+                "async () => await items.session_id()",
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = completed(out);
+
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Completed)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_dispose_while_paused_then_disposes_on_approve() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "hello" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        // Paused is not terminal — the resource must stay open for the resume.
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        let resumed = h.approve(&execution_id).await;
+        completed(resumed);
+
+        // Disposed exactly once, on the terminal (completed) transition.
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Completed)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disposes_with_rejected_when_a_pending_action_is_rejected() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "nope" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, pending, _) = paused(first);
+
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        h.reject(pending[0].seq, &execution_id).await;
+
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Rejected)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_dispose_on_a_stale_reject_that_doesnt_terminate_the_run() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "stale" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        // A seq that isn't pending (no such entry) — reject is a no-op, so the run
+        // stays paused/resumable and its resources must NOT be torn down. The
+        // no-op is reported to the caller so it doesn't claim the run was
+        // rejected.
+        assert!(!h.reject(999, &execution_id).await);
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        // The run is still live: approving it completes normally.
+        let resumed = h.approve(&execution_id).await;
+        completed(resumed);
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Completed)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disposes_with_rolled_back_after_a_rollback_reverts_effects() {
+        let h = host();
+        let out = h
+            .run(
+                r#"async () => await items.add_note({ text: "hi" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = completed(out);
+
+        // Completed first, so dispose fired once with "completed".
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Completed)]
+        );
+
+        h.rollback(&execution_id).await;
+
+        // Rollback is a second terminal transition — dispose fires again.
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![
+                disposed(&execution_id, ExecutionEndStatus::Completed),
+                disposed(&execution_id, ExecutionEndStatus::RolledBack)
+            ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // onPassEnd — per-pass lifecycle (fires on pause too, before dispose)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fires_on_pass_end_for_every_pass_including_the_pause() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "hi" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        // The pausing pass ended — on_pass_end fired with "paused", while
+        // dispose_execution (terminal-only) did not.
+        assert_eq!(
+            h.pass_ends(),
+            vec![(execution_id.clone(), PassEndStatus::Paused)]
+        );
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        let resumed = h.approve(&execution_id).await;
+        completed(resumed);
+
+        assert_eq!(
+            h.pass_ends(),
+            vec![
+                (execution_id.clone(), PassEndStatus::Paused),
+                (execution_id.clone(), PassEndStatus::Completed)
+            ]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Ephemeral tools (replay: "reexecute") — results stay out of the log
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn re_executes_ephemeral_reads_on_replay_instead_of_replaying_a_result() {
+        let h = host();
+        let code = r#"async () => {
+      const r = await items.read_counter();
+      await items.create_item({ title: "t" });
+      return r;
+    }"#;
+        let first = h.run(code, RunOptions::default()).await;
+        let (execution_id, _, _) = paused(first);
+
+        let resumed = h.approve(&execution_id).await;
+        let (_, result, _) = completed(resumed);
+        // The read ran twice (once per pass) — the resumed pass re-executed it
+        // and saw the fresh value rather than a replayed one.
+        assert_eq!(result, Some(json!({ "reads": 2 })));
+
+        // The durable log never stored the ephemeral result.
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id)
+            .expect("the execution");
+        let entry = exec
+            .log
+            .iter()
+            .flatten()
+            .find(|e| e.method == "read_counter")
+            .expect("the read_counter entry");
+        assert_eq!(entry.state, ToolLogEntryState::Applied);
+        assert_eq!(entry.result, None);
+        assert_eq!(entry.ephemeral, Some(true));
+    }
+
+    // -----------------------------------------------------------------------
+    // Storage codec — binary results round-trip through the durable log
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replays_a_binary_result_from_the_log_intact_after_a_pause() {
+        let h = host();
+        let code = r#"async () => {
+      const bytes = await items.get_bytes();
+      await items.create_item({ title: "b" });
+      return { isBytes: bytes instanceof Uint8Array, values: Array.from(bytes) };
+    }"#;
+        let first = h.run(code, RunOptions::default()).await;
+        let (execution_id, _, _) = paused(first);
+
+        // On resume, get_bytes is REPLAYED from the durable log (not re-executed)
+        // — the stored value must decode back to a real Uint8Array.
+        let resumed = h.approve(&execution_id).await;
+        let (_, result, _) = completed(resumed);
+        assert_eq!(
+            result,
+            Some(json!({ "isBytes": true, "values": [1, 2, 3, 4, 5] }))
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Durable-log size guard — oversized values fail with an actionable error
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fails_a_run_whose_recorded_call_result_exceeds_the_durable_limit() {
+        let h = host();
+        let out = h
+            .run(
+                "async () => { const r = await items.big_result(); return r.length; }",
+                RunOptions::default(),
+            )
+            .await;
+
+        let (execution_id, error) = errored(out);
+        assert!(error.contains("too large to record durably"), "{error}");
+        assert!(
+            error.contains("Write large data to a file or workspace"),
+            "{error}"
+        );
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id);
+        assert_eq!(exec.map(|e| e.status), Some(ExecutionStatus::Error));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeps_a_completed_run_whose_final_result_is_oversized_audit_placeholder() {
+        let h = host();
+        // No connector call records the big value — only the final result is big.
+        // Replay never needs the final result, so the run completes and the audit
+        // trail stores a placeholder note instead.
+        let out = h
+            .run(
+                r#"async () => "y".repeat(1_100_000)"#,
+                RunOptions::default(),
+            )
+            .await;
+
+        let (execution_id, result, _) = completed(out);
+        // The model still gets the real result.
+        assert_eq!(
+            result
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(|s| s.encode_utf16().count()),
+            Some(1_100_000)
+        );
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id)
+            .expect("the execution");
+        assert_eq!(exec.status, ExecutionStatus::Completed);
+        let audit = exec
+            .result
+            .as_ref()
+            .and_then(Value::as_str)
+            .expect("a string result");
+        assert!(
+            audit.contains("result omitted from the audit trail"),
+            "{audit}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // expirePaused — stale awaiting-approval runs get reclaimed
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expires_stale_paused_runs_and_disposes_their_resources() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "stale" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        // A young pause is not touched.
+        assert_eq!(h.expire_paused(60_000).await, Vec::<String>::new());
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        // Rust port: sleep 2 ms so the run's `updated_at` is strictly before the
+        // cutoff `now - 0` (the sweep compares `updated_at < cutoff`).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        // maxAgeMs 0 → everything paused is stale.
+        assert_eq!(h.expire_paused(0).await, vec![execution_id.clone()]);
+
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id)
+            .expect("the execution");
+        assert_eq!(exec.status, ExecutionStatus::Rejected);
+        let error = exec.error.expect("an error");
+        assert!(error.contains("Expired awaiting approval"), "{error}");
+        assert_eq!(h.pending(None).await, Vec::<PendingAction>::new());
+        // Per-execution resources were reclaimed.
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Rejected)]
+        );
+        // The expired run cannot be revived.
+        let revived = h.approve(&execution_id).await;
+        errored(revived);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expires_a_stale_running_run_left_behind_by_a_dead_host() {
+        let h = host();
+        let id = h.begin_only("async () => 1").await;
+
+        // A fresh running run is not touched.
+        assert_eq!(h.expire_paused(60_000).await, Vec::<String>::new());
+
+        // Rust port: sleep 2 ms so `updated_at < now - 0` holds (see above).
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        assert_eq!(h.expire_paused(0).await, vec![id.clone()]);
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == id)
+            .expect("the execution");
+        assert_eq!(exec.status, ExecutionStatus::Error);
+        let error = exec.error.expect("an error");
+        assert!(error.contains("Expired while running"), "{error}");
+
+        // The flip is conditional on the observed status — a second sweep no-ops.
+        assert_eq!(h.expire_paused(0).await, Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_non_terminal_execution_disposes_its_connector_resources() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "delete-me" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        assert_eq!(h.lifecycle().disposed, vec![]);
+        assert!(h.delete_execution(&execution_id).await);
+
+        // The paused run's resources (e.g. a browser session) were not leaked.
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![disposed(&execution_id, ExecutionEndStatus::Rejected)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_oversized_execution_code_with_a_model_actionable_error() {
+        let h = host();
+        let out = h
+            .run(
+                &format!(
+                    "async () => {{ /* {} */ return 1; }}",
+                    "x".repeat(1_000_001)
+                ),
+                RunOptions::default(),
+            )
+            .await;
+        let (_, error) = errored(out);
+        assert!(error.contains("too large to record durably"), "{error}");
+        // Nothing was recorded for it.
+        assert_eq!(h.executions(None).await.len(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime identity — explicit name, connector requirements as data
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn keeps_histories_separate_across_runtime_names() {
+        let h = host();
+        h.run(r#"async () => "default""#, RunOptions::default())
+            .await;
+        h.run(
+            r#"async () => "other""#,
+            RunOptions {
+                max_executions: None,
+                name: Some("other".to_string()),
+            },
+        )
+        .await;
+
+        let default_execs = h.executions(None).await;
+        let other_execs = h.executions(Some("other")).await;
+        assert_eq!(default_execs.len(), 1);
+        assert_eq!(other_execs.len(), 1);
+        assert_eq!(default_execs[0].result, Some(json!("default")));
+        assert_eq!(other_execs[0].result, Some(json!("other")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn records_connector_requirements_and_refuses_to_resume_without_them() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "needs items" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id)
+            .expect("the execution");
+        assert_eq!(exec.connectors, Some(vec!["items".to_string()]));
+
+        // Same runtime name, but the connector set no longer has "items" — the
+        // resume must fail with a clear error instead of diverging mid-replay.
+        let resumed = h.approve_without_items(&execution_id).await;
+        let (_, error) = errored(resumed);
+        assert!(
+            error.contains(r#"requires connector(s) "items""#),
+            "{error}"
+        );
+
+        // Still paused — the failed resume didn't consume or corrupt the run.
+        let after = h.approve(&execution_id).await;
+        completed(after);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refuses_to_run_a_snippet_whose_connectors_are_missing() {
+        let h = host();
+        let out = h
+            .run(
+                "async () => (await items.list_items()).length",
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = completed(out);
+        h.save_snippet("counter", "counts", &execution_id).await;
+
+        let snippet = h
+            .snippets()
+            .await
+            .into_iter()
+            .find(|s| s.name == "counter")
+            .expect("the snippet");
+        assert_eq!(snippet.connectors, Some(vec!["items".to_string()]));
+
+        let reuse = h.run_snippet_without_items("counter").await;
+        // The snippet refusal surfaces as the snippet-run's value (an error
+        // object), so the outer run completes with that explanation.
+        let (_, result, _) = completed(reuse);
+        let result = result.expect("a result");
+        let error = result["error"].as_str().expect("an error string");
+        assert!(
+            error.contains(r#"requires connector(s) "items""#),
+            "{error}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // transformResult — reshape the model-facing result (run + resume)
+    // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn applies_transform_result_to_the_result_on_both_run_and_resume() {
+        let h = host();
+        h.enable_shaping();
+
+        // Initial run: a completed read is shaped.
+        let read = h
+            .run(
+                "async () => await items.list_items()",
+                RunOptions::default(),
+            )
+            .await;
+        let (_, result, _) = completed(read);
+        assert_eq!(result, Some(json!({ "shaped": [] })));
+
+        // Resume after approval: the result is shaped on the resume pass too.
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "z" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+
+        let resumed = h.approve(&execution_id).await;
+        let (_, result, _) = completed(resumed);
+        assert_eq!(result, Some(json!({ "shaped": { "id": 1, "title": "z" } })));
+
+        // The raw (unshaped) result is preserved on the execution audit trail.
+        let execs = h.executions(None).await;
+        let rec = execs.iter().find(|e| e.id == execution_id);
+        assert_eq!(
+            rec.and_then(|e| e.result.clone()),
+            Some(json!({ "id": 1, "title": "z" }))
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Unawaited connector calls — the sandbox must not outlive the execution
+    // -----------------------------------------------------------------------
+
+    // Rust port: adapted. Code Mode's test also counted the connector
+    // `RpcTarget`s the sandbox released (`trackConnectorReleases`,
+    // `connectorReleases`): a Dynamic Worker counts as in-flight while it has an
+    // outstanding call to the host, so a program that returned without awaiting
+    // a connector call could leave its sandbox in flight for the life of the
+    // Durable Object, until the eleventh run failed with "Dynamic worker
+    // concurrency limit exceeded". That release counting is Workers-only and is
+    // dropped. `ExecutionGate` covers the same risk here. The runs and the
+    // disposal checks are kept.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn does_not_keep_the_sandbox_in_flight_when_a_program_returns_with_a_connector_call_pending()
+     {
+        let h = host();
+
+        let runs: i64 = 12;
+        for i in 0..runs {
+            let out = h
+                .run(
+                    &format!(r#"async () => {{ items.hang({{ x: "slow" }}); return {i}; }}"#),
+                    RunOptions::default(),
+                )
+                .await;
+            let (_, result, _) = completed(out);
+            assert_eq!(result, Some(json!(i)));
+        }
+
+        // The terminal runs were still disposed exactly once each.
+        let disposed = h.lifecycle().disposed;
+        assert_eq!(disposed.len(), runs as usize);
+        assert!(
+            disposed
+                .iter()
+                .all(|(_, status)| *status == ExecutionEndStatus::Completed)
+        );
+    }
+}
+
+// Rust port: the stand-in for `evictDurableObject(stub)` is `Host::evict`. It
+// drops the host's runtimes, `FacetHost` and connector, then builds a new `Host`
+// over the same directory with a fresh `ItemsConnector`, so its counters and
+// logs start empty. The directory outlives the first host: the temp directory
+// is an `Arc` that `evict` hands on, so dropping the first host doesn't delete
+// it.
+mod codemode_recovery_after_forced_durable_object_eviction {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replays_recorded_reads_without_executing_them_on_the_fresh_connector() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => {
+      const before = await items.list_items();
+      const bytes = await items.get_bytes();
+      const created = await items.create_item({ title: "x" });
+      return {
+        beforeCount: before.length,
+        bytes: Array.from(bytes),
+        created
+      };
+    }"#,
+                RunOptions::default(),
+            )
+            .await;
+
+        let (execution_id, _, _) = paused(first);
+        let counts = h.execution_counts();
+        assert_eq!((counts.list_items, counts.get_bytes), (1, 1));
+
+        let h = h.evict();
+
+        // The connector counters are instance-only. Both reset to zero, while the
+        // pending action remains in the runtime facet's durable log.
+        let counts = h.execution_counts();
+        assert_eq!((counts.list_items, counts.get_bytes), (0, 0));
+        let pending = h.pending(Some(&execution_id)).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].execution_id, execution_id);
+        assert_eq!(pending[0].connector, "items");
+        assert_eq!(pending[0].method, "create_item");
+
+        let resumed = h.approve(&execution_id).await;
+        let (_, result, _) = completed(resumed);
+
+        assert_eq!(
+            result,
+            Some(json!({
+                "beforeCount": 0,
+                "bytes": [1, 2, 3, 4, 5],
+                "created": { "id": 1, "title": "x" }
+            }))
+        );
+        let counts = h.execution_counts();
+        assert_eq!((counts.list_items, counts.get_bytes), (0, 0));
+        assert_eq!(h.side_effects().created, vec![json!({ "title": "x" })]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disposes_the_fresh_connector_when_a_rehydrated_run_completes() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "dispose-me" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, _, _) = paused(first);
+        assert_eq!(
+            h.pass_ends(),
+            vec![(execution_id.clone(), PassEndStatus::Paused)]
+        );
+        assert_eq!(h.lifecycle().disposed, vec![]);
+
+        let h = h.evict();
+
+        assert_eq!(h.pass_ends(), vec![]);
+        let resumed = h.approve(&execution_id).await;
+        completed(resumed);
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![(execution_id.clone(), ExecutionEndStatus::Completed)]
+        );
+        assert_eq!(
+            h.pass_ends(),
+            vec![(execution_id.clone(), PassEndStatus::Completed)]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejects_a_pending_run_reconstructed_from_storage() {
+        let h = host();
+        let first = h
+            .run(
+                r#"async () => await items.create_item({ title: "nope" })"#,
+                RunOptions::default(),
+            )
+            .await;
+        let (execution_id, pending, _) = paused(first);
+
+        let h = h.evict();
+
+        assert!(h.reject(pending[0].seq, &execution_id).await);
+        assert_eq!(
+            h.lifecycle().disposed,
+            vec![(execution_id.clone(), ExecutionEndStatus::Rejected)]
+        );
+        let exec = h
+            .executions(None)
+            .await
+            .into_iter()
+            .find(|e| e.id == execution_id);
+        assert_eq!(exec.map(|e| e.status), Some(ExecutionStatus::Rejected));
+        assert_eq!(h.side_effects().created, Vec::<Value>::new());
+        assert_eq!(h.pending(None).await, Vec::<PendingAction>::new());
     }
 }
