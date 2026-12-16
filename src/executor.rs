@@ -334,6 +334,134 @@ const TIMERS: &str = r#"
 }
 "#;
 
+// Rust port: `structuredClone`, which QuickJS lacks and Workers has (Code
+// Mode's own OpenAPI sandbox code calls it). It follows the HTML structured
+// clone algorithm for the values a script can make here: primitives, plain
+// objects (own enumerable string keys), arrays, Date, RegExp, Map, Set,
+// ArrayBuffer, typed arrays, DataView, Error objects and the Boolean, Number,
+// String and BigInt wrappers. Shared and circular references are kept, and
+// prototypes are not (a class instance comes back as a plain object).
+// Anything else throws a `DataCloneError`, worded as Node and V8 word it:
+// `<String(value)> could not be cloned.`, with `#<ConstructorName>` standing
+// for an object. There is no `DOMException` to use, so the error is an `Error`
+// with `name` "DataCloneError" and `code` 25 (`DOMException.DATA_CLONE_ERR`).
+// The `options` argument (`transfer`) is ignored. Like `TIMERS` it is a
+// function that sets the global, so that its helpers never become globals.
+const STRUCTURED_CLONE: &str = r##"
+() => {
+  const toTag = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const typedArrays = {};
+  for (const name of [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+    "Int32Array", "Uint32Array", "Float16Array", "Float32Array", "Float64Array",
+    "BigInt64Array", "BigUint64Array",
+  ]) {
+    if (typeof globalThis[name] === "function") typedArrays[name] = globalThis[name];
+  }
+  const errors = {
+    Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
+  };
+  const uncloneable = new Set([
+    "WeakMap", "WeakSet", "WeakRef", "Promise", "FinalizationRegistry",
+    "Generator", "AsyncGenerator", "Symbol",
+  ]);
+  const fail = (what) => {
+    const error = new Error(what + " could not be cloned.");
+    error.name = "DataCloneError";
+    error.code = 25;
+    return error;
+  };
+  const describe = (v) => {
+    if (typeof v === "function") return Function.prototype.toString.call(v);
+    if (typeof v === "symbol") return String(v);
+    if (typeof v === "object" && v !== null) {
+      const ctor = v.constructor;
+      return "#<" + (typeof ctor === "function" && ctor.name ? ctor.name : "Object") + ">";
+    }
+    return String(v);
+  };
+  const define = (o, k, value) =>
+    Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false });
+  const copyKeys = (from, to, seen) => {
+    for (const key of Object.keys(from)) to[key] = clone(from[key], seen);
+  };
+  const clone = (v, seen) => {
+    if (typeof v === "function" || typeof v === "symbol") throw fail(describe(v));
+    if (typeof v !== "object" || v === null) return v;
+    if (seen.has(v)) return seen.get(v);
+    const tag = toTag(v);
+    let out;
+    if (Array.isArray(v)) {
+      out = new Array(v.length);
+      seen.set(v, out);
+      copyKeys(v, out, seen);
+    } else if (tag === "Date") {
+      out = new Date(Date.prototype.getTime.call(v));
+      seen.set(v, out);
+    } else if (tag === "RegExp") {
+      out = new RegExp(v.source, v.flags);
+      seen.set(v, out);
+    } else if (tag === "Map") {
+      out = new Map();
+      seen.set(v, out);
+      const entries = [];
+      Map.prototype.forEach.call(v, (value, key) => entries.push([key, value]));
+      for (const [key, value] of entries) out.set(clone(key, seen), clone(value, seen));
+    } else if (tag === "Set") {
+      out = new Set();
+      seen.set(v, out);
+      const values = [];
+      Set.prototype.forEach.call(v, (value) => values.push(value));
+      for (const value of values) out.add(clone(value, seen));
+    } else if (tag === "ArrayBuffer") {
+      out = ArrayBuffer.prototype.slice.call(v, 0);
+      seen.set(v, out);
+    } else if (tag === "DataView") {
+      const buffer = clone(v.buffer, seen);
+      out = new DataView(buffer, v.byteOffset, v.byteLength);
+      seen.set(v, out);
+    } else if (hasOwn(typedArrays, tag) && ArrayBuffer.isView(v)) {
+      const buffer = clone(v.buffer, seen);
+      out = new typedArrays[tag](buffer, v.byteOffset, v.length);
+      seen.set(v, out);
+    } else if (tag === "Error") {
+      const Ctor = hasOwn(errors, v.name) && v instanceof errors[v.name] ? errors[v.name] : Error;
+      out = new Ctor();
+      seen.set(v, out);
+      if (hasOwn(v, "message")) define(out, "message", String(v.message));
+      if (typeof v.stack === "string") define(out, "stack", v.stack);
+      if (hasOwn(v, "cause")) define(out, "cause", clone(v.cause, seen));
+    } else if (tag === "Number") {
+      out = Object(Number.prototype.valueOf.call(v));
+      seen.set(v, out);
+    } else if (tag === "String") {
+      out = Object(String.prototype.valueOf.call(v));
+      seen.set(v, out);
+    } else if (tag === "Boolean") {
+      out = Object(Boolean.prototype.valueOf.call(v));
+      seen.set(v, out);
+    } else if (tag === "BigInt") {
+      out = Object(BigInt.prototype.valueOf.call(v));
+      seen.set(v, out);
+    } else if (uncloneable.has(tag)) {
+      throw fail(describe(v));
+    } else {
+      out = {};
+      seen.set(v, out);
+      copyKeys(v, out, seen);
+    }
+    return out;
+  };
+  globalThis.structuredClone = function structuredClone(value) {
+    if (arguments.length === 0) {
+      throw new TypeError("structuredClone requires at least 1 argument, but only 0 were passed");
+    }
+    return clone(value, new Map());
+  };
+}
+"##;
+
 // Rust port: the sandbox codec's own `__stringifyForCodemode` and
 // `__parseForCodemode`, without making them globals. They carry values between
 // the host and the sandbox: binary values travel as codec envelopes.
@@ -977,7 +1105,7 @@ async fn evaluate_in<'js>(
     })
 }
 
-/// Defines `console`, `setTimeout`, `clearTimeout`, `btoa` and `atob`:
+/// Defines `console`, `setTimeout`, `clearTimeout`, `structuredClone`, `btoa` and `atob`:
 /// globals Workers has and QuickJS lacks.
 fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     let setup = |err: rquickjs::Error| format!("Could not set up the sandbox: {err}");
@@ -999,6 +1127,15 @@ fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<(), String> {
     let timers: Function = ctx.eval(TIMERS).catch(ctx).map_err(caught_message)?;
     timers
         .call::<_, ()>((sleep,))
+        .catch(ctx)
+        .map_err(caught_message)?;
+
+    let structured_clone: Function = ctx
+        .eval(STRUCTURED_CLONE)
+        .catch(ctx)
+        .map_err(caught_message)?;
+    structured_clone
+        .call::<_, ()>(())
         .catch(ctx)
         .map_err(caught_message)?;
 
@@ -2295,6 +2432,140 @@ mod tests {
                     "InvalidCharacterError: The string to be decoded is not correctly encoded."
                 ]))
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn structured_clone_copies_each_supported_type() {
+            // Expected values are what Node 26 gives for the same script.
+            let result = run(r#"async () => {
+  const out = {};
+  const date = new Date(86400000);
+  const dc = structuredClone(date);
+  out.date = [dc instanceof Date, dc !== date, dc.getTime()];
+  const re = /a(b)/gi; re.lastIndex = 2;
+  const rc = structuredClone(re);
+  out.regexp = [rc instanceof RegExp, rc !== re, rc.source, rc.flags, rc.lastIndex];
+  const m = new Map([["k", { n: 1 }]]);
+  const mc = structuredClone(m);
+  out.map = [mc instanceof Map, mc.size, mc.get("k").n, mc.get("k") !== m.get("k")];
+  const s = new Set([1, "two", [3]]);
+  const sc = structuredClone(s);
+  out.set = [sc instanceof Set, sc.size, sc.has(1), sc.has("two"), [...sc][2].length];
+  const buf = new ArrayBuffer(8);
+  new Uint8Array(buf).set([1, 2, 3, 4, 5, 6, 7, 8]);
+  const bc = structuredClone(buf);
+  out.buffer = [bc instanceof ArrayBuffer, bc !== buf, bc.byteLength, Array.from(new Uint8Array(bc))];
+  const ta = new Uint16Array(buf, 2, 2);
+  const tc = structuredClone(ta);
+  out.typed = [tc instanceof Uint16Array, tc.byteOffset, tc.length, tc.buffer.byteLength, Array.from(tc)];
+  const f64 = structuredClone(new Float64Array([1.5, -2]));
+  out.float = [f64 instanceof Float64Array, Array.from(f64)];
+  const big = structuredClone(new BigInt64Array([5n]));
+  out.bigint = [big instanceof BigInt64Array, String(big[0])];
+  const dv = structuredClone(new DataView(buf, 1, 3));
+  out.dataview = [dv instanceof DataView, dv.byteOffset, dv.byteLength, dv.getUint8(0)];
+  const e = new RangeError("bad");
+  const ec = structuredClone(e);
+  out.error = [ec instanceof RangeError, ec !== e, ec.name, ec.message, typeof ec.stack];
+  const custom = new Error("x"); custom.name = "Custom";
+  out.customError = [structuredClone(custom).name];
+  const w = [structuredClone(Object(1)), structuredClone(Object("s")), structuredClone(Object(false))];
+  out.wrappers = [w[0] instanceof Number, w[0].valueOf(), w[1] instanceof String, w[1].valueOf(), w[1].length, w[2] instanceof Boolean, w[2].valueOf()];
+  out.prims = [structuredClone(1), structuredClone("s"), structuredClone(null), structuredClone(undefined) === undefined, Object.is(structuredClone(-0), -0), Number.isNaN(structuredClone(NaN)), String(structuredClone(10n))];
+  class P { constructor() { this.a = 1; } get b() { return 2; } }
+  const pc = structuredClone(new P());
+  out.instance = [pc instanceof P, Object.getPrototypeOf(pc) === Object.prototype, pc.a, "b" in pc];
+  const keys = structuredClone({ x: 1, [Symbol("s")]: 2 });
+  out.keys = [Object.keys(keys), Object.getOwnPropertySymbols(keys).length];
+  const arr = [1, , 3]; arr.extra = 4;
+  const ac = structuredClone(arr);
+  out.array = [Array.isArray(ac), ac.length, 1 in ac, ac.extra];
+  return out;
+}"#)
+            .await;
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.result,
+                Some(json!({
+                    "date": [true, true, 86400000],
+                    "regexp": [true, true, "a(b)", "gi", 0],
+                    "map": [true, 1, 1, true],
+                    "set": [true, 3, true, true, 1],
+                    "buffer": [true, true, 8, [1, 2, 3, 4, 5, 6, 7, 8]],
+                    "typed": [true, 2, 2, 8, [1027, 1541]],
+                    "float": [true, [1.5, -2]],
+                    "bigint": [true, "5"],
+                    "dataview": [true, 1, 3, 2],
+                    "error": [true, true, "RangeError", "bad", "string"],
+                    "customError": ["Error"],
+                    "wrappers": [true, 1, true, "s", 1, true, false],
+                    "prims": [1, "s", null, true, true, true, "10"],
+                    "instance": [false, true, 1, false],
+                    "keys": [["x"], 0],
+                    "array": [true, 3, false, 4]
+                }))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn structured_clone_keeps_references_throws_data_clone_errors_and_copies() {
+            // Expected values are what Node 26 gives for the same script.
+            let result = run(r#"async () => {
+  const out = {};
+  const shared = { n: 1 };
+  const c = structuredClone({ a: shared, b: shared, list: [shared] });
+  out.shared = [c.a === c.b, c.a === c.list[0], c.a !== shared];
+  const circ = { name: "loop", list: [] };
+  circ.self = circ; circ.list.push(circ);
+  const cc = structuredClone(circ);
+  out.circular = [cc !== circ, cc.self === cc, cc.list[0] === cc, cc.name];
+  const m = new Map(); m.set("me", m);
+  const mc = structuredClone(m);
+  out.mapCircular = [mc.get("me") === mc, mc !== m];
+  const buf = new ArrayBuffer(4);
+  const bc = structuredClone({ buf, view: new Uint8Array(buf) });
+  out.sharedBuffer = [bc.view.buffer === bc.buf];
+  const tryClone = (v) => { try { structuredClone(v); return "no error"; } catch (e) { return [e.name, e.message, e.code]; } };
+  out.fn = tryClone(() => {});
+  out.nested = tryClone({ a: { b: function foo() {} } });
+  out.sym = tryClone(Symbol("s"));
+  out.symProp = tryClone({ a: Symbol("q") });
+  out.weak = tryClone(new WeakMap());
+  out.promise = tryClone(Promise.resolve());
+  const orig = { a: { b: [1, 2] }, d: new Date(0), m: new Map([[1, { x: 1 }]]) };
+  const cl = structuredClone(orig);
+  cl.a.b.push(3); cl.a.z = 1; cl.m.get(1).x = 2; cl.d.setTime(5);
+  out.original = [orig.a.b, Object.keys(orig.a), orig.m.get(1).x, orig.d.getTime()];
+  return out;
+}"#)
+            .await;
+            assert_eq!(result.error, None);
+            assert_eq!(
+                result.result,
+                Some(json!({
+                    "shared": [true, true, true],
+                    "circular": [true, true, true, "loop"],
+                    "mapCircular": [true, true],
+                    "sharedBuffer": [true],
+                    "fn": ["DataCloneError", "() => {} could not be cloned.", 25],
+                    "nested": ["DataCloneError", "function foo() {} could not be cloned.", 25],
+                    "sym": ["DataCloneError", "Symbol(s) could not be cloned.", 25],
+                    "symProp": ["DataCloneError", "Symbol(q) could not be cloned.", 25],
+                    "weak": ["DataCloneError", "#<WeakMap> could not be cloned.", 25],
+                    "promise": ["DataCloneError", "#<Promise> could not be cloned.", 25],
+                    "original": [[1, 2], ["b"], 1, 0]
+                }))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn structured_clone_leaves_no_helper_global_behind() {
+            let result = run(
+                "async () => Object.getOwnPropertyNames(globalThis).filter(n => /clone|typedArrays|uncloneable/i.test(n))",
+            )
+            .await;
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(json!(["structuredClone"])));
         }
 
         #[tokio::test(flavor = "multi_thread")]
