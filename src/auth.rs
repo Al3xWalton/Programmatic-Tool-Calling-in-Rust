@@ -233,14 +233,44 @@ fn refuse_symlink(path: &Path) -> Result<()> {
     }
 }
 
-/// A server's error text with control characters (ESC included) removed, so
-/// it can't send terminal escape sequences. Nothing else is cut.
+/// Error text made safe to print: control characters (ESC included) are
+/// removed, so it can't send terminal escape sequences, and every `http://`
+/// or `https://` address is cut down to its origin (scheme://host[:port]).
+/// A server's path or query can hold an API key, and rmcp and reqwest quote
+/// the whole URL in their errors. Nothing else is cut.
 pub fn plain(error: &impl std::fmt::Display) -> String {
-    error
+    let text: String = error
         .to_string()
         .chars()
         .filter(|c| !c.is_control())
-        .collect()
+        .collect();
+    origins_only(&text)
+}
+
+/// `text` with the path, query, fragment and any `user:pass@` of each
+/// `http(s)://` address removed.
+fn origins_only(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = ["https://", "http://"]
+        .iter()
+        .filter_map(|s| rest.to_ascii_lowercase().find(s).map(|i| (i, s.len())))
+        .min()
+    {
+        let (start, scheme_len) = at;
+        let after = &rest[start + scheme_len..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '\\'))
+            .unwrap_or(after.len());
+        let (address, tail) = after.split_at(end);
+        let authority = &address[..address.find(['/', '?', '#']).unwrap_or(address.len())];
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        out.push_str(&rest[..start + scheme_len]);
+        out.push_str(host);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// serde_json's error category, for messages that must not quote data.
@@ -389,6 +419,18 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn error_text_shows_origins_only() {
+        let text = plain(
+            &"error sending request for url (http://127.0.0.1:1/mcp/PATHSECRET?api_key=QUERYSECRET) and \"https://u:pw@Example.com/a/b#f\" then http://h",
+        );
+        assert_eq!(
+            text,
+            "error sending request for url (http://127.0.0.1:1) and \"https://Example.com\" then http://h"
+        );
+        assert_eq!(plain(&"no address here"), "no address here");
     }
 
     #[test]

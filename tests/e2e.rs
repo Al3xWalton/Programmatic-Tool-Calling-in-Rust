@@ -879,6 +879,32 @@ fn a_failed_server_says_why_in_the_left_out_line() {
     assert!(!stderr.contains("server \"demo\" left out"), "{stderr}");
 }
 
+/// A `url` server's path and query can hold an API key: a failed connection
+/// names the origin only.
+#[test]
+fn a_failed_url_server_shows_its_origin_and_nothing_more() {
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-url-secret-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let _guard = TempDir(dir.clone());
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        "[servers.remote]\nurl = \"http://127.0.0.1:1/mcp/PATHSECRET?api_key=QUERYSECRET\"\n",
+    )
+    .expect("config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["serve", "--config"])
+        .arg(&config)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run ptc");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("server \"remote\" left out"), "{stderr}");
+    assert!(stderr.contains("http://127.0.0.1:1"), "{stderr}");
+    assert!(!stderr.contains("PATHSECRET"), "{stderr}");
+    assert!(!stderr.contains("QUERYSECRET"), "{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reject_without_seq_rejects_the_only_pending_action() {
     let s = start_durable("a-reject-noseq", &gated_config()).await;

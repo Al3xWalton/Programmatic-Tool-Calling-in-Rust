@@ -268,7 +268,10 @@ async fn list_tools(name: &str, client: &Client, tail: Option<&StderrTail>) -> O
                 Some(tail) => tail.explain().await,
                 None => String::new(),
             };
-            eprintln!("ptc: server \"{name}\" left out: listing its tools failed: {e}{why}");
+            eprintln!(
+                "ptc: server \"{name}\" left out: listing its tools failed: {}{why}",
+                plain(&e)
+            );
             None
         }
     }
@@ -337,7 +340,7 @@ impl McpConnectionLike for UpstreamConnection {
             match self.client.call_tool(params).await {
                 Ok(result) => serde_json::to_value(&result).map_err(|e| e.to_string()),
                 Err(ServiceError::McpError(e)) => Err(e.message.to_string()),
-                Err(e) => Err(format!("server \"{}\" failed: {e}", self.name)),
+                Err(e) => Err(format!("server \"{}\" failed: {}", self.name, plain(&e))),
             }
         })
     }
@@ -621,7 +624,7 @@ impl ServerHandler for Hub {
             Ok(result) => Ok(result.into()),
             Err(ServiceError::McpError(e)) => Err(e),
             Err(e) => Err(ErrorData::internal_error(
-                format!("server \"{server}\" failed: {e}"),
+                format!("server \"{server}\" failed: {}", plain(&e)),
                 None,
             )),
         }
