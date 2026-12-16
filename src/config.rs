@@ -40,6 +40,11 @@ pub struct ServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub disabled: bool,
+    /// Tool names, as the server lists them, that pause for the user's
+    /// approval in `--durable` mode. Empty by default: nothing is gated unless
+    /// listed. Plain `ptc serve` has no approvals and ignores it.
+    #[serde(default)]
+    pub requires_approval: Vec<String>,
 }
 
 /// The servers to connect to, plus a message for each entry that was skipped.
@@ -83,7 +88,7 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
         span.map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1)
     };
     // Syntax first: its messages describe the syntax, not the values.
-    let _: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
         anyhow!(
             "{} is not valid TOML: {} (line {})",
             path.display(),
@@ -94,7 +99,7 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
     // Shape second: serde's messages can quote a value, so only the line is shown.
     let config: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
         anyhow!(
-            "{} has a wrong type in [servers] (line {}); check that args is a list and env, headers and cwd are the right kind",
+            "{} has a wrong type in [servers] (line {}); check that args and requires_approval are lists of strings and env, headers and cwd are the right kind",
             path.display(),
             line_of(e.span()).unwrap_or(0)
         )
@@ -103,6 +108,15 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
     let mut loaded = Loaded::default();
     for (name, server) in config.servers {
         if server.disabled {
+            continue;
+        }
+        // A misspelt approval key would leave tools ungated, so it fails
+        // closed. Other unknown keys stay ignored: older configs carry some.
+        if let Some(key) = misspelt_approval_key(&table, &name) {
+            loaded.problems.push(format!(
+                "server \"{name}\" skipped: unknown key `{key}`; did you mean `requires_approval`? (in {})",
+                path.display()
+            ));
             continue;
         }
         match validate(&name, &server) {
@@ -117,10 +131,27 @@ fn parse(text: &str, path: &Path) -> Result<Loaded> {
     Ok(loaded)
 }
 
+/// A key under `[servers.<name>]` that mentions approval but isn't
+/// `requires_approval`.
+fn misspelt_approval_key(table: &toml::Table, server: &str) -> Option<String> {
+    table
+        .get("servers")?
+        .get(server)?
+        .as_table()?
+        .keys()
+        .find(|k| k.to_lowercase().contains("approv") && *k != "requires_approval")
+        .cloned()
+}
+
 fn validate(name: &str, server: &ServerConfig) -> Result<(), String> {
     if !is_js_identifier(name) {
         return Err(format!(
             "server \"{name}\" skipped: its name must be a JavaScript identifier (letters, digits, _ and $, not starting with a digit)"
+        ));
+    }
+    if server.requires_approval.iter().any(|t| t.trim().is_empty()) {
+        return Err(format!(
+            "server \"{name}\" skipped: `requires_approval` has an empty entry; list tool names, e.g. [\"create_issue\"]"
         ));
     }
     match (&server.command, &server.url) {
@@ -273,6 +304,65 @@ disabled = true
         let msg = format!("{e:#}");
         assert!(msg.contains("line 3"));
         assert!(!msg.contains("s3cret"));
+    }
+
+    #[test]
+    fn requires_approval_defaults_to_empty_and_parses_a_list() {
+        let loaded = load_text(
+            "[servers.a]\ncommand = \"x\"\n[servers.b]\ncommand = \"x\"\nrequires_approval = [\"create_issue\", \"delete\"]\n",
+        )
+        .unwrap();
+        assert!(loaded.servers["a"].requires_approval.is_empty());
+        assert_eq!(
+            loaded.servers["b"].requires_approval,
+            ["create_issue", "delete"]
+        );
+    }
+
+    #[test]
+    fn a_misspelt_approval_key_skips_the_server() {
+        for key in ["require_approval", "needs_approval", "RequiresApproval"] {
+            let loaded = load_text(&format!(
+                "[servers.a]\ncommand = \"x\"\n{key} = [\"t\"]\n[servers.b]\ncommand = \"x\"\nfuture_key = 1\n"
+            ))
+            .unwrap();
+            assert!(!loaded.servers.contains_key("a"), "{key}");
+            assert!(
+                loaded.servers.contains_key("b"),
+                "other unknown keys stay ignored"
+            );
+            assert!(
+                loaded.problems[0].contains(key)
+                    && loaded.problems[0].contains("requires_approval"),
+                "{:?}",
+                loaded.problems
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_requires_approval_entry_is_reported_and_skipped() {
+        for entry in ["\"\"", "\"  \""] {
+            let loaded = load_text(&format!(
+                "[servers.a]\ncommand = \"x\"\nrequires_approval = [{entry}]\n"
+            ))
+            .unwrap();
+            assert!(loaded.servers.is_empty());
+            assert!(
+                loaded.problems[0].contains("requires_approval"),
+                "{:?}",
+                loaded.problems
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_string_requires_approval_entry_is_an_error_without_values() {
+        let e = load_text("[servers.a]\ncommand = \"x\"\nrequires_approval = [1]\n").unwrap_err();
+        assert!(format!("{e:#}").contains("line 3"));
+        let e = load_text("[servers.a]\ncommand = \"x\"\nrequires_approval = \"s3cret\"\n")
+            .unwrap_err();
+        assert!(!format!("{e:#}").contains("s3cret"));
     }
 
     fn tempfile_dir(tag: &str) -> PathBuf {

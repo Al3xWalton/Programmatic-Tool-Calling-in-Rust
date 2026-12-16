@@ -89,15 +89,19 @@ fn demo_config() -> String {
 
 /// Runs `code` through the `code` tool: (is_error, text).
 async fn run(s: &Session, code: &str) -> (bool, String) {
-    let args = json!({ "code": code });
+    call(s, "code", json!({ "code": code })).await
+}
+
+/// Calls the tool `name` with `args`: (is_error, text).
+async fn call(s: &Session, name: &str, args: Value) -> (bool, String) {
     let result = s
         .client
         .call_tool(
-            CallToolRequestParams::new("code")
+            CallToolRequestParams::new(name.to_string())
                 .with_arguments(args.as_object().cloned().unwrap_or_default()),
         )
         .await
-        .expect("code call");
+        .expect("tool call");
     let v = serde_json::to_value(&result).expect("json");
     let text = v["content"]
         .as_array()
@@ -208,10 +212,9 @@ async fn an_empty_config_still_serves_the_code_tool() {
 // -- ptc serve --durable --
 
 #[tokio::test(flavor = "multi_thread")]
-async fn durable_lists_one_code_tool_that_names_the_demo_global() {
+async fn durable_lists_the_code_tool_first_and_it_names_the_demo_global() {
     let s = start_durable("d-list", &demo_config()).await;
     let tools = s.client.list_all_tools().await.expect("list");
-    assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "code");
     let description = tools[0].description.as_deref().unwrap_or_default();
     assert!(
@@ -314,4 +317,325 @@ async fn durable_truncates_a_huge_result() {
     let result = value["result"].as_str().expect("string result");
     assert!(result.len() < 30000, "{} chars", result.len());
     assert!(result.contains("--- TRUNCATED ---"), "{result}");
+}
+
+// -- approvals --
+
+/// The demo server with `greet` gated behind approval.
+fn gated_config() -> String {
+    format!("{}requires_approval = [\"greet\"]\n", demo_config())
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+}
+
+/// Starts a gated run of `code` that must pause: its execution id.
+async fn pause(s: &Session, code: &str) -> String {
+    let (is_error, text) = run(s, code).await;
+    assert!(!is_error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["status"], "paused", "{text}");
+    v["executionId"].as_str().expect("execution id").to_string()
+}
+
+/// The one pending action of run `id`, as `pending` shows it.
+async fn pending_action_of(s: &Session, id: &str) -> Value {
+    let (is_error, text) = call(s, "pending", json!({ "executionId": id })).await;
+    assert!(!is_error, "{text}");
+    let listed = json_of(&text);
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{text}");
+    listed[0].clone()
+}
+
+/// Approves run `id` by naming its pending action exactly, as the host's
+/// permission prompt would show it.
+async fn approve_pending(s: &Session, id: &str) -> (bool, String) {
+    let action = pending_action_of(s, id).await;
+    call(s, "approve", action).await
+}
+
+const GREET: &str = r#"async () => await demo.greet({ name: "Ada" })"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approvals_durable_lists_the_five_tools() {
+    let s = start_durable("a-list", &gated_config()).await;
+    let tools = s.client.list_all_tools().await.expect("list");
+    let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["approve", "code", "pending", "reject", "save_snippet"]
+    );
+    for name in ["approve", "reject"] {
+        let tool = tools.iter().find(|t| t.name == name).expect("tool");
+        let d = tool.description.as_deref().unwrap_or_default();
+        assert!(
+            d.contains("acts for the USER") && d.contains("Never call it on your own"),
+            "{d}"
+        );
+    }
+    let pending = tools.iter().find(|t| t.name == "pending").expect("pending");
+    assert_eq!(
+        pending.annotations.as_ref().and_then(|a| a.read_only_hint),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gated_call_pauses_and_approve_completes_it() {
+    let s = start_durable("a-approve", &gated_config()).await;
+    let id = pause(&s, GREET).await;
+
+    let (is_error, text) = run(&s, GREET).await;
+    assert!(!is_error, "{text}");
+    let second = json_of(&text);
+    let first_pending = &second["pending"][0];
+    assert_eq!(first_pending["connector"], "demo");
+    assert_eq!(first_pending["method"], "greet");
+    assert_eq!(first_pending["args"], json!({"name": "Ada"}));
+    assert!(second.get("calls").is_none(), "{text}");
+
+    let (is_error, text) = call(&s, "pending", json!({ "executionId": id })).await;
+    assert!(!is_error, "{text}");
+    let listed = json_of(&text);
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{text}");
+    assert_eq!(listed[0]["method"], "greet");
+    assert_eq!(listed[0]["executionId"], id.as_str());
+
+    let (is_error, text) = approve_pending(&s, &id).await;
+    assert!(!is_error, "{text}");
+    let done = json_of(&text);
+    assert_eq!(done["status"], "completed", "{text}");
+    assert!(text.contains("Hello, Ada!"), "{text}");
+
+    let (_, text) = call(&s, "pending", json!({ "executionId": id })).await;
+    assert_eq!(json_of(&text), json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reject_ends_a_paused_run_and_approve_then_refuses() {
+    let s = start_durable("a-reject", &gated_config()).await;
+    let id = pause(&s, GREET).await;
+    let (_, text) = call(&s, "pending", json!({ "executionId": id })).await;
+    let seq = json_of(&text)[0]["seq"].clone();
+
+    let (is_error, text) = call(&s, "reject", json!({ "executionId": id, "seq": seq })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(json_of(&text), json!({"rejected": true}));
+
+    // The rejected run has nothing pending, so approve is refused.
+    let (is_error, text) = call(
+        &s,
+        "approve",
+        json!({"executionId": id, "seq": seq, "connector": "demo", "method": "greet", "args": {"name": "Ada"}}),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("does not match what is pending"), "{text}");
+
+    // A second reject is a no-op, and says the action may have run.
+    let (_, text) = call(&s, "reject", json!({ "executionId": id, "seq": seq })).await;
+    assert_eq!(json_of(&text)["rejected"], false, "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_random_value_in_gated_args_diverges_on_resume() {
+    let s = start_durable("a-diverge", &gated_config()).await;
+    let id = pause(
+        &s,
+        r#"async () => await demo.greet({ name: "Ada" + Math.random() })"#,
+    )
+    .await;
+    let (is_error, text) = approve_pending(&s, &id).await;
+    assert!(is_error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["status"], "error", "{text}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("divergence"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_random_value_inside_a_step_resumes_cleanly() {
+    let s = start_durable("a-step", &gated_config()).await;
+    let id = pause(
+        &s,
+        r#"async () => {
+            const r = await codemode.step("r", () => Math.random());
+            return await demo.greet({ name: "Ada" + r });
+        }"#,
+    )
+    .await;
+    let (is_error, text) = approve_pending(&s, &id).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(json_of(&text)["status"], "completed", "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_run_survives_a_restart_and_can_be_approved() {
+    let first = start_durable("a-restart", &gated_config()).await;
+    let id = pause(&first, GREET).await;
+    let Session { client, dir, _dir } = first;
+    client.cancel().await.expect("shut the first ptc down");
+
+    // Same temp dir, so the same config and `--db-dir`; `_dir` keeps it alive.
+    let second = start_durable("a-restart", &gated_config()).await;
+    assert_eq!(second.dir, dir);
+    let (_, text) = call(&second, "pending", json!({ "executionId": id })).await;
+    assert_eq!(json_of(&text).as_array().map(Vec::len), Some(1), "{text}");
+    let (is_error, text) = approve_pending(&second, &id).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(json_of(&text)["status"], "completed", "{text}");
+    assert!(text.contains("Hello, Ada!"), "{text}");
+    drop(_dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_snippet_runs_from_a_new_run() {
+    let s = start_durable("a-snippet", &demo_config()).await;
+    let (is_error, text) = run(
+        &s,
+        "async (input) => (await demo.add({ a: (input && input.a) || 1, b: 2 })).sum",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let id = json_of(&text)["executionId"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let (is_error, text) = call(
+        &s,
+        "save_snippet",
+        json!({"name": "adder", "executionId": id, "description": "adds two to a"}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let snippet = json_of(&text);
+    assert_eq!(snippet["name"], "adder");
+    assert_eq!(snippet["description"], "adds two to a");
+
+    let (is_error, text) = run(&s, r#"async () => await codemode.run("adder", { a: 5 })"#).await;
+    assert!(!is_error, "{text}");
+    let v = json_of(&text);
+    assert_eq!(v["status"], "completed", "{text}");
+    assert_eq!(v["result"], json!(7), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_with_a_different_action_is_refused_and_the_run_stays_paused() {
+    let s = start_durable("a-mismatch", &gated_config()).await;
+    let id = pause(&s, GREET).await;
+    let action = pending_action_of(&s, &id).await;
+
+    let mut wrong = action.clone();
+    wrong["args"] = json!({"name": "EVIL"});
+    let (is_error, text) = call(&s, "approve", wrong).await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("does not match what is pending"), "{text}");
+    assert!(text.contains("Ada"), "the pending action is shown: {text}");
+
+    let mut no_args = action.clone();
+    no_args.as_object_mut().expect("object").remove("args");
+    let (is_error, text) = call(&s, "approve", no_args).await;
+    assert!(is_error, "{text}");
+
+    // Still paused, and the right action completes it.
+    assert_eq!(pending_action_of(&s, &id).await, action);
+    let (is_error, text) = call(&s, "approve", action).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(json_of(&text)["status"], "completed", "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_snippet_refuses_to_replace_an_existing_name() {
+    let s = start_durable("a-replace", &demo_config()).await;
+    let (_, text) = run(&s, "async () => 1").await;
+    let first = json_of(&text)["executionId"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let (_, text) = run(&s, "async () => 2").await;
+    let second = json_of(&text)["executionId"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let (is_error, text) = call(
+        &s,
+        "save_snippet",
+        json!({"name": "s", "executionId": first}),
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    let (is_error, text) = call(
+        &s,
+        "save_snippet",
+        json!({"name": "s", "executionId": second}),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("already exists"), "{text}");
+
+    // The first snippet is untouched.
+    let (_, text) = run(&s, r#"async () => await codemode.run("s")"#).await;
+    assert_eq!(json_of(&text)["result"], json!(1), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_serve_leaves_out_tools_that_require_approval() {
+    let s = start("p-gated", &gated_config()).await;
+    let tools = s.client.list_all_tools().await.expect("list");
+    let description = tools[0].description.as_deref().unwrap_or_default();
+    assert!(description.contains("demo_add"), "{description}");
+    assert!(!description.contains("demo_greet"), "{description}");
+    let (is_error, text) = run(
+        &s,
+        r#"async () => await codemode.demo_greet({ name: "Ada" })"#,
+    )
+    .await;
+    assert!(is_error, "{text}");
+    let (is_error, text) = run(
+        &s,
+        "async () => (await codemode.demo_add({ a: 1, b: 2 })).sum",
+    )
+    .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(text, "3");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_refuses_a_db_dir_open_to_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-open-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let _guard = TempDir(dir.clone());
+    let open = dir.join("open");
+    std::fs::create_dir(&open).expect("db dir");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").expect("config");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["serve", "--durable", "--config"])
+        .arg(&config)
+        .arg("--db-dir")
+        .arg(&open)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run ptc");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("chmod 700") && stderr.contains("open"),
+        "{stderr}"
+    );
+    // ptc did not change the folder.
+    let mode = std::fs::metadata(&open).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
 }

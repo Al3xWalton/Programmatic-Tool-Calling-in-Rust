@@ -14,7 +14,7 @@
 //! (never stdout, which belongs to the protocol) and a failed start explains
 //! itself there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +30,12 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::{ConfigureCommandExt, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, RoleServer, ServiceExt};
 
+use ptc::connectors::ConnectorTool;
 use ptc::connectors::{
     CodemodeConnector, McpConnectionLike, McpConnector, McpConnectorHost, McpTool,
 };
 use ptc::executor_types::BoxFuture;
+use ptc::sanitize_tool_name;
 use serde_json::Value;
 
 use crate::config::ServerConfig;
@@ -53,14 +55,31 @@ pub struct Hub {
 impl Hub {
     /// Builds a hub from connected clients, listing each one's tools. A
     /// client whose listing fails is reported on stderr and left out.
-    pub async fn new(clients: Vec<(String, Client)>) -> Self {
+    ///
+    /// Plain `ptc serve` has no approvals, so it fails closed, as Code Mode's
+    /// non-durable paths do with `needsApproval` tools: every tool a server's
+    /// `requires_approval` names is left out, so scripts can't see or call it.
+    /// A server whose `requires_approval` names a tool it doesn't list is left
+    /// out whole: a typo must not leave the real tool ungated.
+    pub async fn new(
+        clients: Vec<(String, Client)>,
+        servers: &BTreeMap<String, ServerConfig>,
+    ) -> Self {
         let mut hub = Hub {
             clients: HashMap::new(),
             tools: Vec::new(),
         };
         for (name, client) in sorted(clients) {
             if let Some(tools) = list_tools(&name, &client).await {
+                let wanted = approval_names(servers, &name);
+                let listed: Vec<&str> = tools.iter().map(|t| &*t.name).collect();
+                if report_unknown(&name, wanted, &listed) {
+                    continue;
+                }
                 for mut tool in tools {
+                    if wanted.contains(&tool.name.to_string()) {
+                        continue;
+                    }
                     tool.name = format!("{name}.{}", tool.name).into();
                     hub.tools.push(tool);
                 }
@@ -73,7 +92,7 @@ impl Hub {
     /// Connects every server at once. Each one that fails is reported on
     /// stderr in one line and left out; the rest carry on.
     pub async fn connect(servers: &BTreeMap<String, ServerConfig>) -> Self {
-        Self::new(connect_clients(servers).await).await
+        Self::new(connect_clients(servers).await, servers).await
     }
 
     /// How many servers are connected.
@@ -197,11 +216,22 @@ impl McpConnectionLike for UpstreamConnection {
 struct UpstreamConnector {
     name: String,
     connection: Arc<UpstreamConnection>,
+    /// Tool names that pause for approval, already sanitized: the `tool`
+    /// hook is given the sanitized name.
+    requires_approval: HashSet<String>,
 }
 
 impl McpConnector for UpstreamConnector {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    /// Sets `requires_approval` on the tools the config lists.
+    fn tool(&self, name: &str, t: ConnectorTool) -> ConnectorTool {
+        ConnectorTool {
+            requires_approval: t.requires_approval || self.requires_approval.contains(name),
+            ..t
+        }
     }
 
     fn create_connection(&self) -> BoxFuture<'_, Result<Arc<dyn McpConnectionLike>, String>> {
@@ -227,13 +257,54 @@ pub async fn connect_connectors(
             continue;
         }
         if let Some(connection) = UpstreamConnection::new(name.clone(), client).await {
+            let listed: Vec<&str> = connection.tools.iter().map(|t| t.name.as_str()).collect();
+            let wanted = approval_names(servers, &name);
+            if report_unknown(&name, wanted, &listed) {
+                continue;
+            }
             connectors.push(Arc::new(McpConnectorHost::new(UpstreamConnector {
+                requires_approval: wanted.iter().map(|t| sanitize_tool_name(t)).collect(),
                 name,
                 connection: Arc::new(connection),
             })));
         }
     }
     connectors
+}
+
+/// The `requires_approval` names configured for `server`.
+fn approval_names<'a>(servers: &'a BTreeMap<String, ServerConfig>, server: &str) -> &'a [String] {
+    servers
+        .get(server)
+        .map(|cfg| cfg.requires_approval.as_slice())
+        .unwrap_or_default()
+}
+
+/// Reports, in one stderr line, the `requires_approval` names the server
+/// doesn't list, and says whether there were any: the server is then left out.
+fn report_unknown(server: &str, wanted: &[String], listed: &[&str]) -> bool {
+    let unknown = unknown_tools(wanted, listed);
+    if unknown.is_empty() {
+        return false;
+    }
+    eprintln!(
+        "ptc: server \"{server}\" left out: requires_approval names {}, which the server doesn't list; check the spelling",
+        unknown
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    true
+}
+
+/// The `requires_approval` entries the server doesn't list: likely typos.
+fn unknown_tools<'a>(wanted: &'a [String], listed: &[&str]) -> Vec<&'a str> {
+    wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !listed.contains(w))
+        .collect()
 }
 
 /// The one connector name Code Mode's runtime refuses.
@@ -417,8 +488,67 @@ mod tests {
     async fn two_server_hub() -> (Hub, Running, Running) {
         let (sa, ca) = upstream("alpha").await;
         let (sb, cb) = upstream("beta").await;
-        let hub = Hub::new(vec![("beta".into(), cb), ("alpha".into(), ca)]).await;
+        let hub = Hub::new(
+            vec![("beta".into(), cb), ("alpha".into(), ca)],
+            &BTreeMap::new(),
+        )
+        .await;
         (hub, sa, sb)
+    }
+
+    #[test]
+    fn unknown_approval_names_are_the_ones_the_server_lacks() {
+        let wanted = vec!["greet".to_string(), "gret".to_string()];
+        assert_eq!(unknown_tools(&wanted, &["add", "greet"]), ["gret"]);
+        assert!(unknown_tools(&[], &["add"]).is_empty());
+    }
+
+    fn approving(entries: &[&str]) -> ServerConfig {
+        ServerConfig {
+            requires_approval: entries.iter().map(|e| e.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_serve_leaves_out_tools_that_require_approval() {
+        let (sa, ca) = upstream("alpha").await;
+        let servers = BTreeMap::from([("alpha".to_string(), approving(&["fail"]))]);
+        let hub = Hub::new(vec![("alpha".into(), ca)], &servers).await;
+        let (_server, client) = client_of(hub).await;
+        let names: Vec<_> = client
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(names, ["alpha.echo"]);
+        let err = client
+            .call_tool(CallToolRequestParams::new("alpha.fail"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::McpError(_)));
+        drop(sa);
+    }
+
+    #[tokio::test]
+    async fn a_misspelt_approval_name_leaves_the_server_out() {
+        let (sa, ca) = upstream("alpha").await;
+        let (sb, cb) = upstream("beta").await;
+        let servers = BTreeMap::from([("alpha".to_string(), approving(&["fial"]))]);
+        let hub = Hub::new(vec![("alpha".into(), ca), ("beta".into(), cb)], &servers).await;
+        assert_eq!(hub.server_count(), 1);
+        let (_server, client) = client_of(hub).await;
+        let names: Vec<_> = client
+            .list_all_tools()
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(names, ["beta.echo", "beta.fail"]);
+        drop((sa, sb));
     }
 
     #[tokio::test]

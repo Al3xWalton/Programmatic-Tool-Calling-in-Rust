@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use ptc::executor::{QuickJsExecutor, QuickJsExecutorOptions};
 use ptc::mcp::{CodeMcpServerOptions, code_mcp_server};
@@ -45,7 +45,8 @@ enum Command {
         durable: bool,
         /// Directory for the durable runtime's database (default:
         /// ~/.ptc/runtime). It holds tool arguments and results, so it is
-        /// created readable by its owner only.
+        /// created readable by its owner only; ptc refuses to start if it
+        /// is open to group or others.
         #[arg(long, value_name = "PATH", requires = "durable")]
         db_dir: Option<PathBuf>,
     },
@@ -125,7 +126,8 @@ async fn serve_stdio<H: rmcp::ServerHandler>(handler: H) -> Result<()> {
 
 /// The runtime directory: `--db-dir`, else `~/.ptc/runtime`, created with
 /// mode 0700 on Unix when missing (the database holds tool arguments and
-/// results). A directory that already exists keeps its permissions.
+/// results). A directory that already exists keeps its permissions, but must
+/// not give group or others any access.
 fn runtime_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     let dir = flag
         .or_else(|| dirs::home_dir().map(|h| h.join(".ptc").join("runtime")))
@@ -137,6 +139,25 @@ fn runtime_dir(flag: Option<PathBuf>) -> Result<PathBuf> {
     builder
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
+    // The database holds tool arguments and results, so the directory must be
+    // private. An existing directory is never chmod-ed here: `--db-dir .`
+    // must not change the user's folder.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dir)
+            .with_context(|| format!("reading {}", dir.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "{} is accessible to other users (mode {:o}); run `chmod 700 \"{}\"` or pass another --db-dir",
+                dir.display(),
+                mode & 0o777,
+                dir.display()
+            );
+        }
+    }
     Ok(dir)
 }
 
