@@ -1,9 +1,10 @@
 # Setting up ptc (for agents)
 
-You are installing **ptc**, an unofficial Rust port of Cloudflare's Code Mode,
-and connecting its MCP server (`ptc serve`) to yourself. Follow these steps
-in order. Run each command, check its result, and stop with a clear message
-to the user if a step fails. Do not skip the checks.
+You are installing **ptc**, a program that lets a model call tools by writing
+code, inspired by Cloudflare's Code Mode, and connecting its MCP server
+(`ptc serve`) to yourself. Follow these steps in order. Run each command,
+check its result, and stop with a clear message to the user if a step fails.
+Do not skip the checks.
 
 The user must do two things themselves: accept the terms in step 0, and
 decide in step 5 which MCP servers ptc wraps and which of their tools need
@@ -13,7 +14,7 @@ approval. Everything else you can do.
 
 Before installing anything, show the user this, word for word:
 
-> ptc is an unofficial tool, provided as is, without warranty. Scripts the
+> ptc is provided as is, without warranty. Scripts the
 > model writes call your real tools, with your credentials. You are
 > responsible for following the terms and policies of every server you
 > connect. An approval is only as strong as your agent's permission prompt on

@@ -1,9 +1,10 @@
 # Programmatic Tool Calling in Rust
 
-An unofficial Rust port of Cloudflare's Code Mode, as a command-line tool and
-MCP server. `ptc serve` gives an AI agent one `code` tool: the model writes
-JavaScript that calls the tools of the MCP servers you configure, chains
-them, filters the results and returns only what it needs, so it can answer
+A program that lets a model call tools by writing code, inspired by
+Cloudflare's Code Mode, as a command-line tool and MCP server. `ptc serve`
+gives an AI agent one `code` tool: the model writes JavaScript that calls the
+tools of the MCP servers you configure, chains them, filters the results and
+returns only what it needs, so it can answer
 questions like `which of my open pull requests have failing checks?` or
 `which files in my project mention the old API name?`. The script
 runs in QuickJS and can never touch the network, your files or your
@@ -12,13 +13,13 @@ environment: the only thing it can reach is the MCP servers in your config.
 **Set it up with an agent.** Paste this into Claude Code, Codex or Cursor:
 
 ```
-Download and set up the unofficial Programmatic Tool Calling in Rust (ptc) CLI and its MCP server by following https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/SETUP.md
+Download and set up the Programmatic Tool Calling in Rust (ptc) CLI and its MCP server by following https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/SETUP.md
 ```
 
 **Update it with an agent.** Paste this to get the newest version:
 
 ```
-Update the unofficial Programmatic Tool Calling in Rust (ptc) CLI and its MCP server to the newest version by following https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/UPDATE.md
+Update the Programmatic Tool Calling in Rust (ptc) CLI and its MCP server to the newest version by following https://github.com/Al3xWalton/Programmatic-Tool-Calling-in-Rust/blob/main/UPDATE.md
 ```
 
 Or run `ptc update` to see what's new and `ptc update --apply` to install
@@ -26,7 +27,7 @@ it. ptc has no `update` tool for agents: the agent runs these in a terminal.
 
 ## Use at your own risk
 
-This is an unofficial tool, provided **as is, without warranty of any kind**.
+This tool is provided **as is, without warranty of any kind**.
 By using it you accept that:
 
 - **Scripts the model writes call your real tools, with your credentials.**
@@ -115,10 +116,10 @@ client.
 
 ## How it works
 
-Code Mode replaces a long list of tool definitions with one `code` tool. The
-model writes a short script instead of making a call per step, so filtering,
-joining and looping happen in code, and only the final result comes back to
-the model. See [docs/index.md](docs/index.md).
+Like Code Mode, ptc replaces a long list of tool definitions with one `code`
+tool. The model writes a short script instead of making a call per step, so
+filtering, joining and looping happen in code, and only the final result
+comes back to the model. See [docs/index.md](docs/index.md).
 
 In plain mode every tool of every configured server is a method on
 `codemode`, named `<server>_<tool>`. Tools listed in `requires_approval` are
@@ -139,6 +140,6 @@ own host and writing your own connectors: see
   without notice, and parts of this tool may stop working. There is no
   warranty: see `LICENSE`.
 - Not affiliated with or endorsed by Cloudflare.
-- A port of `@cloudflare/codemode` 0.5.9 (commit `4d40001`). Where ptc
-  differs is listed in `docs/`. See `NOTICE`.
+- Inspired by Cloudflare's Code Mode (`@cloudflare/codemode` 0.5.9). Where
+  ptc differs is listed in `docs/`. See `NOTICE`.
 - MIT. See `LICENSE` and `NOTICE`.
