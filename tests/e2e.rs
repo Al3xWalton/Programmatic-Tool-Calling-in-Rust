@@ -11,20 +11,24 @@ use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use serde_json::{Value, json};
 
 /// `cargo test` builds examples next to the binaries.
-fn demo_server() -> PathBuf {
+fn example(name: &str) -> PathBuf {
     let ptc = PathBuf::from(env!("CARGO_BIN_EXE_ptc"));
     ptc.parent()
         .and_then(|deps_or_debug| {
-            let direct = deps_or_debug.join("examples").join("demo_server");
+            let direct = deps_or_debug.join("examples").join(name);
             if direct.exists() {
                 Some(direct)
             } else {
                 deps_or_debug
                     .parent()
-                    .map(|p| p.join("examples").join("demo_server"))
+                    .map(|p| p.join("examples").join(name))
             }
         })
         .unwrap_or_default()
+}
+
+fn demo_server() -> PathBuf {
+    example("demo_server")
 }
 
 struct TempDir(PathBuf);
@@ -891,4 +895,186 @@ async fn reject_without_seq_rejects_the_only_pending_action() {
     let (is_error, text) = call(&s, "reject", json!({ "executionId": id })).await;
     assert!(is_error, "{text}");
     assert!(text.contains("Nothing is pending"), "{text}");
+}
+
+// ---- `ptc auth`, against the fake OAuth server in examples/ ----
+
+/// The fake OAuth server, killed when dropped.
+struct FakeOauth {
+    base: String,
+    _child: tokio::process::Child,
+}
+
+async fn start_fake_oauth(args: &[&str]) -> FakeOauth {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = tokio::process::Command::new(example("oauth_demo_server"))
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the fake OAuth server");
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let base = lines
+        .next_line()
+        .await
+        .expect("read the fake server's address")
+        .expect("the fake server printed its address");
+    FakeOauth {
+        base,
+        _child: child,
+    }
+}
+
+/// A temp dir with a config naming the fake server `fake`, a `command`
+/// server `local` and a server `other` at an address nothing serves.
+fn auth_dir_with_config(name: &str, fake: &FakeOauth) -> (TempDir, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("ptc-e2e-auth-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let guard = TempDir(dir.clone());
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[servers.fake]\nurl = \"{}/mcp\"\n\n[servers.local]\ncommand = \"echo\"\n\n[servers.hdr]\nurl = \"http://127.0.0.1:9/mcp\"\nheaders = {{ Authorization = \"Bearer x\" }}\n",
+            fake.base
+        ),
+    )
+    .expect("config");
+    (guard, config)
+}
+
+/// Runs `ptc auth <args> --config <config>` to the end: (success, stdout, stderr).
+fn ptc_auth(config: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .arg("auth")
+        .args(args)
+        .arg("--config")
+        .arg(config)
+        .output()
+        .expect("run ptc auth");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `ptc auth login fake --no-browser`, with the "browser" played by reqwest:
+/// it follows the sign-in address (and its redirect to ptc's loopback
+/// listener). Returns (success, stdout, stderr).
+async fn login_fake(config: &std::path::Path) -> (bool, String, String) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ptc"))
+        .args(["auth", "login", "fake", "--no-browser", "--config"])
+        .arg(config)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start ptc auth login");
+    let mut stdout = child.stdout.take().expect("stdout");
+    let mut stderr = BufReader::new(child.stderr.take().expect("stderr")).lines();
+    let mut seen = String::new();
+    let mut url = None;
+    while let Some(line) = stderr.next_line().await.expect("read stderr") {
+        seen.push_str(&line);
+        seen.push('\n');
+        if line.starts_with("http://") {
+            url = Some(line);
+            break;
+        }
+    }
+    let url = url.unwrap_or_else(|| panic!("no sign-in address printed: {seen}"));
+    let page = reqwest::get(&url)
+        .await
+        .expect("follow the sign-in address");
+    assert!(page.status().is_success(), "browser got {}", page.status());
+    while let Some(line) = stderr.next_line().await.expect("read stderr") {
+        seen.push_str(&line);
+        seen.push('\n');
+    }
+    let status = child.wait().await.expect("wait for ptc");
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).await.expect("read stdout");
+    (status.success(), out, seen)
+}
+
+fn assert_no_token_text(text: &str) {
+    for secret in ["fake-access", "fake-refresh", "fake-code"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_login_status_and_logout_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = start_fake_oauth(&[]).await;
+    let (_guard, config) = auth_dir_with_config("round-trip", &fake);
+    let file = config.parent().unwrap().join("auth").join("fake.json");
+
+    let (ok, out, err) = login_fake(&config).await;
+    assert!(ok, "login failed: {err}");
+    assert_eq!(out.trim(), "Signed in to fake.");
+    assert_no_token_text(&format!("{out}{err}"));
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(file.parent().unwrap()), 0o700);
+
+    let (ok, text, _) = ptc_auth(&config, &["status"]);
+    assert!(ok);
+    assert!(text.contains("State    signed in"), "{text}");
+    assert!(text.contains("Renews   yes, on its own"), "{text}");
+    assert!(text.contains("Expires  "), "{text}");
+    assert!(text.contains("uses headers from the config"), "{text}");
+    assert!(
+        !text.contains("local"),
+        "command servers are not listed: {text}"
+    );
+    assert_no_token_text(&text);
+
+    let (ok, text, _) = ptc_auth(&config, &["status", "--json"]);
+    assert!(ok);
+    assert_no_token_text(&text);
+    let report: Value = serde_json::from_str(&text).expect("status --json is JSON");
+    let fake_row = report
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["server"] == "fake"))
+        .expect("a row for fake");
+    assert_eq!(fake_row["state"], "signed_in");
+    assert_eq!(fake_row["renews"], true);
+    assert!(
+        fake_row["expires_at"]
+            .as_str()
+            .is_some_and(|t| t.ends_with('Z'))
+    );
+    let hdr_row = report
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["server"] == "hdr"))
+        .expect("a row for hdr");
+    assert_eq!(hdr_row["state"], "uses_headers");
+
+    let (ok, text, _) = ptc_auth(&config, &["logout", "fake"]);
+    assert!(ok);
+    assert_eq!(text.trim(), "Signed out of fake.");
+    assert!(!file.exists());
+    let (_, text, _) = ptc_auth(&config, &["status", "--json"]);
+    assert!(text.contains("needs_sign_in"), "{text}");
+    let (ok, text, _) = ptc_auth(&config, &["logout", "fake"]);
+    assert!(ok);
+    assert!(text.contains("Nothing stored"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_login_to_an_unknown_or_command_server_is_a_clear_error() {
+    let fake = start_fake_oauth(&[]).await;
+    let (_guard, config) = auth_dir_with_config("errors", &fake);
+    let (ok, _, err) = ptc_auth(&config, &["login", "nope", "--no-browser"]);
+    assert!(!ok);
+    assert!(err.contains("no server named \"nope\""), "{err}");
+    let (ok, _, err) = ptc_auth(&config, &["login", "local", "--no-browser"]);
+    assert!(!ok);
+    assert!(err.contains("only `url` servers sign in"), "{err}");
+    let (ok, _, err) = ptc_auth(&config, &["logout", "local"]);
+    assert!(!ok);
+    assert!(err.contains("only `url` servers sign in"), "{err}");
 }

@@ -4,8 +4,8 @@
 //! `config` and `upstream` are modules of the binary, not the library: they
 //! are ptc's own, not part of Code Mode's API.
 
-#[allow(dead_code)] // wired in by `ptc auth` and `ptc serve` in the next stages
 mod auth;
+mod auth_cli;
 mod build;
 mod config;
 mod durable;
@@ -66,10 +66,42 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Sign in to `url` servers that need a browser sign-in (OAuth).
+    Auth {
+        /// Config file (default: $PTC_CONFIG, else ~/.ptc/config.toml).
+        #[arg(long, value_name = "PATH", global = true)]
+        config: Option<PathBuf>,
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Work with ptc's MCP registration.
     Mcp {
         #[command(subcommand)]
         command: McpCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Sign in to one `url` server from the config, in your browser.
+    Login {
+        /// The server's name in the config.
+        server: String,
+        /// Print the sign-in address instead of opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show which `url` servers are signed in. It makes no network calls and
+    /// never prints a token.
+    Status {
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one server's stored sign-in.
+    Logout {
+        /// The server's name in the config.
+        server: String,
     },
 }
 
@@ -98,6 +130,13 @@ async fn main() -> ExitCode {
             db_dir,
         } => serve(config, timeout, durable, db_dir).await,
         Command::Update { apply, json } => update::run(apply, json),
+        Command::Auth { config, command } => match command {
+            AuthCommand::Login { server, no_browser } => {
+                auth_cli::login(config, &server, no_browser).await
+            }
+            AuthCommand::Status { json } => auth_cli::status(config, json),
+            AuthCommand::Logout { server } => auth_cli::logout(config, &server),
+        },
         Command::Mcp {
             command: McpCommand::Install { client, durable },
         } => install::run(client, durable),

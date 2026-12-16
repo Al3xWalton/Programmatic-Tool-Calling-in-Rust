@@ -90,10 +90,17 @@ impl Store {
         builder
             .create(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
-        let mode = std::fs::metadata(&self.dir)
-            .with_context(|| format!("reading {}", self.dir.display()))?
-            .permissions()
-            .mode();
+        self.check_dir()
+    }
+
+    /// The same permission check as [`Store::ensure_dir`], without creating
+    /// the folder: reading and deleting must not leave one behind.
+    fn check_dir(&self) -> Result<()> {
+        let mode = match std::fs::metadata(&self.dir) {
+            Ok(meta) => meta.permissions().mode(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow!("reading {}: {e}", self.dir.display())),
+        };
         if mode & 0o077 != 0 {
             bail!(
                 "{} is accessible to other users (mode {:o}); run `chmod 700 \"{}\"`",
@@ -108,7 +115,7 @@ impl Store {
     /// The stored sign-in, or `None` when there is no file or it is for a
     /// different URL than the config's.
     pub fn read(&self) -> Result<Option<Saved>> {
-        self.ensure_dir()?;
+        self.check_dir()?;
         let path = self.file_path();
         let Some(mut file) = open_existing(&path)? else {
             return Ok(None);
@@ -161,7 +168,7 @@ impl Store {
 
     /// Deletes the file. `true` when there was one.
     pub fn delete(&self) -> Result<bool> {
-        self.ensure_dir()?;
+        self.check_dir()?;
         let path = self.file_path();
         let existed = match std::fs::remove_file(&path) {
             Ok(()) => true,
@@ -471,7 +478,17 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        other.try_lock().unwrap();
+        // Another test's child process, forked at this moment, can hold a
+        // copy of the descriptor until it execs, so give the release a moment.
+        let mut released = false;
+        for _ in 0..200 {
+            if other.try_lock().is_ok() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(released, "the lock was never released");
     }
 
     #[test]
