@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod normalize;
 pub mod resolve;
 pub mod run_code;
+pub mod runtime;
 pub mod shared;
 pub mod snippet;
 pub mod tool;
@@ -37,6 +38,10 @@ pub use json_schema_types::{
 pub use normalize::normalize_code;
 pub use resolve::resolve_provider;
 pub use run_code::run_code;
+pub use runtime::{
+    DEFAULT_MAX_EXECUTIONS, DEFAULT_PAUSED_TTL_MS, ExecutionState, ExecutionStatus,
+    MAX_DURABLE_VALUE_BYTES, PendingAction, ToolDecision, ToolLogEntry,
+};
 pub use shared::{CodeInput, CodeOutput, CreateCodeToolOptions};
 pub use snippet::{SaveSnippetOptions, Snippet};
 // Rust port: `tool::resolve_provider` (ai.ts's schema-validating one) is not
