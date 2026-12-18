@@ -811,11 +811,15 @@ fn mcp_install_cursor_prints_one_line_of_json() {
     let p = ptc_path();
     let (code, out, _) = mcp_install(&["--client", "cursor"]);
     assert_eq!(code, Some(0));
+    // Without the `preserve-order` feature the keys come out sorted.
+    let entry = if cfg!(feature = "preserve-order") {
+        format!("{{\"command\":\"{p}\",\"args\":[\"serve\"]}}")
+    } else {
+        format!("{{\"args\":[\"serve\"],\"command\":\"{p}\"}}")
+    };
     assert_eq!(
         out,
-        format!(
-            "Add to ~/.cursor/mcp.json:\n\n{{\"mcpServers\":{{\"ptc\":{{\"command\":\"{p}\",\"args\":[\"serve\"]}}}}}}\n"
-        )
+        format!("Add to ~/.cursor/mcp.json:\n\n{{\"mcpServers\":{{\"ptc\":{entry}}}}}\n")
     );
     let (_, out, _) = mcp_install(&["--client", "cursor", "--durable"]);
     assert!(out.contains(r#""args":["serve","--durable"]"#), "{out}");

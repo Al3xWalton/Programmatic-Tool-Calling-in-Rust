@@ -302,7 +302,17 @@ mod tests {
             assert_eq!(output["type"], "object");
             assert_eq!(output["properties"]["token"]["type"], "string");
             assert_eq!(output["properties"]["title"]["type"], "string");
-            assert_eq!(output["required"], json!(["token", "title"]));
+            // `required` lists the properties in the map's order, which is
+            // insertion order only with the `preserve-order` feature: it is a
+            // set, so compare it sorted.
+            let mut required: Vec<&str> = output["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .map(|v| v.as_str().expect("name"))
+                .collect();
+            required.sort();
+            assert_eq!(required, ["title", "token"]);
             assert_eq!(desc.descriptors["noOutput"].output_schema, None);
         }
 

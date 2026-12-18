@@ -272,6 +272,9 @@ mod tests {
         }
 
         #[test]
+        // Property order follows the schema, which is kept only with the
+        // `preserve-order` feature; the next test covers the sorted order.
+        #[cfg(feature = "preserve-order")]
         fn should_handle_mcp_tools_with_input_and_output_schemas_from_json_schema() {
             // Rust port: Zod's `fromJSONSchema(schema)` is the schema itself.
             let input_schema = json!({

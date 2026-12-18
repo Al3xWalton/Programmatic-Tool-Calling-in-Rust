@@ -1647,9 +1647,14 @@ mod tests {
 
             let tools = client.list_all_tools().await.unwrap_or_default();
             let description = tools[0].description.clone().unwrap_or_default();
-            assert!(description.ends_with(
+            // The example lists properties in the schema's order, which is
+            // insertion order only with the `preserve-order` feature.
+            let example = if cfg!(feature = "preserve-order") {
                 "Example: async () => { const r = await codemode.mixed_tool({ n: 0, f: true, s: \"...\" }); return r; }"
-            ), "{description}");
+            } else {
+                "Example: async () => { const r = await codemode.mixed_tool({ f: true, n: 0, s: \"...\" }); return r; }"
+            };
+            assert!(description.ends_with(example), "{description}");
         }
 
         #[tokio::test]

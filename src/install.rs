@@ -127,9 +127,13 @@ mod tests {
         assert!(codex.contains("\n# Codex runs ptc's code tool without asking.\n"));
         assert!(!codex.contains("default_tools_approval_mode"));
         let cursor = registration(Client::Cursor, "/p/ptc", true);
-        assert!(cursor.ends_with(
+        // Without the `preserve-order` feature the keys come out sorted.
+        let json = if cfg!(feature = "preserve-order") {
             r#"{"mcpServers":{"ptc":{"command":"/p/ptc","args":["serve","--durable"]}}}"#
-        ));
+        } else {
+            r#"{"mcpServers":{"ptc":{"args":["serve","--durable"],"command":"/p/ptc"}}}"#
+        };
+        assert!(cursor.ends_with(json));
     }
 
     #[test]

@@ -149,6 +149,15 @@ ptc is also a Rust library that mirrors Code Mode's API, for building your
 own host and writing your own connectors: see
 [docs/connectors.md](docs/connectors.md).
 
+## Cargo features
+
+For the library. The `ptc` binary is built with the defaults.
+
+- `preserve-order` (on by default): JSON objects keep their insertion order,
+  like a JavaScript object, by turning on serde_json's `preserve_order`. Use
+  `default-features = false` to leave it off; object keys then come out
+  sorted, and nothing else changes.
+
 ## Notes
 
 - **Provided as is.** MCP servers and the services behind them can change

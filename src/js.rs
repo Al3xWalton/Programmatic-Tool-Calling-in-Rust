@@ -527,10 +527,13 @@ mod tests {
         #[test]
         fn nested_values_keep_key_order() {
             let value = json!({"b": [1, {"z": null, "a": [] }], "a": {}, "c": "x"});
-            assert_eq!(
-                json_stringify(&value),
+            // Without the `preserve-order` feature the map is sorted by key.
+            let expected = if cfg!(feature = "preserve-order") {
                 r#"{"b":[1,{"z":null,"a":[]}],"a":{},"c":"x"}"#
-            );
+            } else {
+                r#"{"a":{},"b":[1,{"a":[],"z":null}],"c":"x"}"#
+            };
+            assert_eq!(json_stringify(&value), expected);
         }
 
         #[test]

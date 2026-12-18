@@ -60,7 +60,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::codec::{parse_for_storage, stringify_for_storage};
 use crate::js::{json_stringify, utf16_len, utf16_prefix};
@@ -253,12 +253,19 @@ fn pending_of(state: &ExecutionState) -> Vec<PendingAction> {
 // `Value`, so it is sorted like any object. The `catch` that returns
 // `undefined` (a cycle) can't happen with a `Value`.
 pub fn stable_stringify(value: Option<&Value>) -> Option<String> {
-    value.map(|v| json_stringify(&sorted(v)))
+    value.map(|v| {
+        let mut out = String::new();
+        write_stable(v, &mut out);
+        out
+    })
 }
 
-/// The value with every object rebuilt as the replacer does:
-/// `Object.keys(record).sort()` order, then integer-like keys first.
-fn sorted(value: &Value) -> Value {
+// Rust-side note: the output is written key by key rather than rebuilt as a
+// `Value`, because a `serde_json::Map` only keeps insertion order with the
+// `preserve-order` feature. This way the sorted order holds with it off too.
+/// Writes the value as `JSON.stringify` would after the replacer: every object
+/// in `Object.keys(record).sort()` order, then integer-like keys first.
+fn write_stable(value: &Value, out: &mut String) {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
@@ -270,14 +277,28 @@ fn sorted(value: &Value) -> Value {
             let (mut indices, others): (Vec<&String>, Vec<&String>) =
                 keys.into_iter().partition(|k| array_index(k).is_some());
             indices.sort_by_key(|k| array_index(k));
-            let mut out = Map::new();
-            for key in indices.into_iter().chain(others) {
-                out.insert(key.clone(), sorted(&map[key]));
+            out.push('{');
+            for (i, key) in indices.into_iter().chain(others).enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_stringify(&Value::String(key.clone())));
+                out.push(':');
+                write_stable(&map[key], out);
             }
-            Value::Object(out)
+            out.push('}');
         }
-        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-        other => other.clone(),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_stable(item, out);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&json_stringify(other)),
     }
 }
 

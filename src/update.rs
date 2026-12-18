@@ -850,25 +850,28 @@ mod tests {
                 "steps"
             ]
         );
-        let keys: Vec<_> = value["status"]
+        let mut keys: Vec<_> = value["status"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
-        assert_eq!(
-            keys,
-            [
-                "installed",
-                "installed_commit",
-                "latest_commit",
-                "up_to_date",
-                "behind_by",
-                "changes",
-                "source_dir",
-                "error"
-            ]
-        );
+        let mut expected = vec![
+            "installed",
+            "installed_commit",
+            "latest_commit",
+            "up_to_date",
+            "behind_by",
+            "changes",
+            "source_dir",
+            "error",
+        ];
+        // Without the `preserve-order` feature the keys come out sorted.
+        if !cfg!(feature = "preserve-order") {
+            expected.sort();
+            keys.sort();
+        }
+        assert_eq!(keys, expected);
         assert_eq!(value["one_command"], "ptc update --apply");
         assert_eq!(value["prompt"], UPDATE_PROMPT);
         assert!(value["prompt"].as_str().unwrap().ends_with(STEPS_URL));

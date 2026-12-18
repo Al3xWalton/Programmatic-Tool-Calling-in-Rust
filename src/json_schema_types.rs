@@ -685,15 +685,16 @@ mod tests {
                 "UserInput",
             );
 
+            // Property order follows the schema with the `preserve-order`
+            // feature, and is sorted by name without it.
+            let (first, second) = if cfg!(feature = "preserve-order") {
+                ("    name: string;", "    age?: number;")
+            } else {
+                ("    age?: number;", "    name: string;")
+            };
             assert_eq!(
                 result,
-                [
-                    "type UserInput = {",
-                    "    name: string;",
-                    "    age?: number;",
-                    "}"
-                ]
-                .join("\n")
+                ["type UserInput = {", first, second, "}"].join("\n")
             );
         }
 
@@ -754,6 +755,9 @@ mod tests {
         }
 
         #[test]
+        // Property order follows the schema, which is kept only with the
+        // `preserve-order` feature; the next test covers the sorted order.
+        #[cfg(feature = "preserve-order")]
         fn converts_arrays_with_typed_items() {
             let result = convert(
                 json!({
@@ -1073,6 +1077,9 @@ mod tests {
         }
 
         #[test]
+        // Property order follows the schema, which is kept only with the
+        // `preserve-order` feature; the next test covers the sorted order.
+        #[cfg(feature = "preserve-order")]
         fn generates_types_for_multiple_tools_with_name_sanitization() {
             let result = generate(vec![
                 (
@@ -1134,6 +1141,9 @@ mod tests {
         }
 
         #[test]
+        // Property order follows the schema, which is kept only with the
+        // `preserve-order` feature; the next test covers the sorted order.
+        #[cfg(feature = "preserve-order")]
         fn generates_typed_output_schemas_when_provided() {
             let result = generate(vec![(
                 "getUser",
@@ -1198,6 +1208,9 @@ mod tests {
         }
 
         #[test]
+        // Property order follows the schema, which is kept only with the
+        // `preserve-order` feature; the next test covers the sorted order.
+        #[cfg(feature = "preserve-order")]
         fn generates_types_from_mcp_style_tool_definitions() {
             let result = generate(vec![
                 (

@@ -513,6 +513,13 @@ const CODEC_FUNCTIONS: &str = r#"
 pub struct QuickJsExecutorOptions {
     /// Timeout in milliseconds for code execution. Defaults to 60000 (60s).
     pub timeout: Option<u64>,
+    /// Memory limit for the QuickJS heap, in bytes. `None` means 128 MiB, the
+    /// size of a Worker isolate.
+    ///
+    /// Rust-side addition: Code Mode has no such option (a Worker's limit is
+    /// fixed). A script that goes over the limit fails with an out-of-memory
+    /// error. For hosts with little memory, such as a phone.
+    pub memory_limit: Option<usize>,
     /// Additional modules to make available in the sandbox.
     /// Keys are module specifiers (e.g. `"mylib.js"`), values are module source code.
     ///
@@ -536,6 +543,7 @@ pub struct QuickJsExecutorOptions {
 /// ```
 pub struct QuickJsExecutor {
     timeout: u64,
+    memory_limit: usize,
     modules: IndexMap<String, String>,
 }
 
@@ -547,7 +555,12 @@ impl QuickJsExecutor {
         // `const { "executor.js": _, ...safeModules } = options.modules ?? {}`
         let mut modules = options.modules;
         modules.shift_remove("executor.js");
-        QuickJsExecutor { timeout, modules }
+        let memory_limit = options.memory_limit.unwrap_or(MEMORY_LIMIT);
+        QuickJsExecutor {
+            timeout,
+            memory_limit,
+            modules,
+        }
     }
 }
 
@@ -569,6 +582,7 @@ struct SandboxJob {
     handle: Handle,
     gate: Arc<ExecutionGate>,
     timeout: u64,
+    memory_limit: usize,
 }
 
 impl Executor for QuickJsExecutor {
@@ -857,6 +871,7 @@ impl QuickJsExecutor {
             handle,
             gate: Arc::clone(&gate),
             timeout: timeout_ms,
+            memory_limit: self.memory_limit,
         };
         let (tx, rx) = oneshot::channel();
         let spawned = std::thread::Builder::new()
@@ -898,6 +913,7 @@ async fn sandbox(job: SandboxJob) -> ExecuteResult {
         handle,
         gate,
         timeout,
+        memory_limit,
     } = job;
     // Rust port: Workers stops a CPU-bound script with the isolate's CPU
     // limit; the harness's own `setTimeout` race can't, as a tight loop never
@@ -916,7 +932,7 @@ async fn sandbox(job: SandboxJob) -> ExecuteResult {
         Ok(rt) => rt,
         Err(err) => return failure(format!("Could not start the QuickJS runtime: {err}")),
     };
-    rt.set_memory_limit(MEMORY_LIMIT).await;
+    rt.set_memory_limit(memory_limit).await;
     let deadline = Instant::now() + Duration::from_millis(timeout) + INTERRUPT_GRACE;
     {
         let interrupted = Arc::clone(&interrupted);
@@ -1994,6 +2010,41 @@ mod tests {
 
             assert_eq!(result.result, Some(json!([{ "id": 1, "title": "bug" }])));
             assert_eq!(*calls.lock().unwrap(), vec![vec![json!({})]]);
+        }
+
+        // Rust-side addition: `memory_limit`.
+        const ALLOCATE: &str =
+            "async () => { const a = new Array(2000000).fill(7); return a.length; }";
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_small_memory_limit_fails_a_large_allocation() {
+            let executor = QuickJsExecutor::new(QuickJsExecutorOptions {
+                memory_limit: Some(2 * 1024 * 1024),
+                ..Default::default()
+            });
+
+            let result = executor
+                .execute(ALLOCATE, vec![codemode_provider(vec![])], None)
+                .await;
+
+            assert_eq!(result.result, None);
+            assert!(
+                result
+                    .error
+                    .expect("an error")
+                    .to_lowercase()
+                    .contains("out of memory")
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_default_memory_limit_allows_the_same_allocation() {
+            let result = executor()
+                .execute(ALLOCATE, vec![codemode_provider(vec![])], None)
+                .await;
+
+            assert_eq!(result.error, None);
+            assert_eq!(result.result, Some(json!(2000000)));
         }
 
         #[tokio::test(flavor = "multi_thread")]

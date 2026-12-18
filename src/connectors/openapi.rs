@@ -957,8 +957,11 @@ mod tests {
             p["a"],
             json!({"type": "string", "description": "from param"})
         );
-        let b: Vec<&String> = p["b"].as_object().expect("b").keys().collect();
-        assert_eq!(b, ["type", "description", "format"]);
+        // Which keys are there is the contract; their order is only kept with
+        // the `preserve-order` feature, so compare them sorted.
+        let mut b: Vec<&String> = p["b"].as_object().expect("b").keys().collect();
+        b.sort();
+        assert_eq!(b, ["description", "format", "type"]);
         assert_eq!(p["b"]["description"], "own");
         assert_eq!(p["c"], json!({"description": "from param"}));
         assert_eq!(p["d"], json!({"type": "string"}));

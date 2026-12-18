@@ -3106,13 +3106,16 @@ mod tests {
             });
             let model = CodemodeTool::to_model_output(&output);
             assert_eq!(model.kind, "json");
-            assert_eq!(
-                json_stringify(&model.value),
+            // Without the `preserve-order` feature the keys come out sorted.
+            let expected = if cfg!(feature = "preserve-order") {
                 r#"{"status":"completed","executionId":"e","result":1,"logs":["a"]}"#
-            );
+            } else {
+                r#"{"executionId":"e","logs":["a"],"result":1,"status":"completed"}"#
+            };
+            assert_eq!(json_stringify(&model.value), expected);
             assert_eq!(
                 serde_json::to_string(&model).unwrap(),
-                r#"{"type":"json","value":{"status":"completed","executionId":"e","result":1,"logs":["a"]}}"#
+                format!(r#"{{"type":"json","value":{expected}}}"#)
             );
         }
 

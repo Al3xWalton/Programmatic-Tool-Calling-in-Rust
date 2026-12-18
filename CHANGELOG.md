@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Two Rust-side additions to the library (not Code Mode behaviour). Defaults are
+unchanged for ptc's own users.
+
+- **`QuickJsExecutorOptions::memory_limit`:** the QuickJS heap limit in bytes.
+  `None` keeps the 128 MiB default. A script over the limit fails with an
+  out-of-memory error. The new public field breaks a struct literal that
+  names every field; `..Default::default()` keeps working.
+- **`preserve-order` feature (on by default):** turns on serde_json's
+  `preserve_order`, so JSON objects keep their insertion order like a
+  JavaScript object. A dependent can use `default-features = false` to leave
+  it off: object keys then come out sorted (generated types, `describe` and
+  `search` output, objects handed to scripts) and nothing is lost. Replay
+  comparison of recorded call arguments sorts keys itself and is unaffected.
+
 ## 0.3.0
 
 The first public release.
